@@ -17,24 +17,35 @@ the token in its configuration. Protect your backups.
 
 ## Gate buttons
 
-Use **Open Gate** to request a momentary pulse. Each button identifies a door
-or actuator by address and output. Check the mapping on the monitor before
-using a button in an automation. Two buttons can share a label.
+Use **Open Gate** to request a pulse. Each button identifies an output by
+kind, address and index. Labels can repeat. Check the mapping on the monitor
+before using a button in an automation. A pulse requires a door with an
+unambiguous `peer` action. Other doors and actuators report an error.
 
-**An error can mean the gate moved.** The monitor can accept a command without
-confirming it. Home Assistant reports that outcome as indeterminate. Check the
-gate before another press. Avoid automatic retries.
+A normal return from `button.press` means Home Assistant submitted all six
+frames. **The gate position remains unknown.** A partial write raises an
+error even if the gate moved. Check the gate before another press. Avoid
+automatic retries.
 
-The integration sends at most one sequence per press. A request expires after
-two seconds, including time waiting for the shared connection. The integration
-suppresses another press of the same output for three seconds and refuses
-commands during an active video call.
+The integration attempts one sequence per press. A request expires after
+two seconds, including time waiting for registration renewal. A press can
+wait for a short renewal to finish. A longer renewal
+can block a press. The integration also refuses presses during video and
+suppresses repeat presses of the same output for three seconds.
+
+Find **Last gate command** under Diagnostics. The sensor shows the most
+recent result since setup. Its states are `submitted`, `partial`, `not_sent` and `rejected`.
+The integration reserves `acknowledged` for a verified reply. Attributes
+include `reason`, a UTC `timestamp`, `frames_written` and `frames_total`.
+The count includes registration and advances after each completed drain.
+A duplicate raises a service error with reason `duplicate_suppressed`.
 
 ## Doorbell events
 
-The local CTPP listener sends `comelit_intercom_doorbell` events. If the local
-connection drops, calls may be missed. Ring reliability and the inherited
-camera and audio features still need separate testing.
+The local listener sends `comelit_intercom_doorbell` events. A ring leaves
+the channel free for a gate press from a notification. It never starts a
+video preview. Manual camera requests can still occupy the channel.
+If the local connection drops, the listener can miss calls.
 
 ## Credits
 
