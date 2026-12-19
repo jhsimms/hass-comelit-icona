@@ -337,3 +337,21 @@ For future video work, commit `32b682a` contains
 `VideoCallSession.async_open_door_on_ctpp` in `icona/video_call.py`.
 Both paths are relative to `custom_components/comelit_intercom`. Gate
 commands stay disabled during video until a capture validates that path.
+
+### Inbound answer history
+
+Commit `0e501c0` is the last revision with the inbound path that `d1ca22f`
+removed. For future video work, see these parts together.
+
+- The coordinator used `_has_entrance_camera`, `_on_inbound_ring` and
+  `async_start_inbound_video`. Its renewal ACK stamp was
+  `init_ts + _VIP_ACK_TS_INCR` modulo 2³².
+- The stream manager provided `async_start_inbound`, `async_answer_inbound`,
+  `async_grab_snapshot` and `async_release_after_snapshot`.
+- The camera waited for a new snapshot after a ring. The Answer button
+  and `auto_answer` option controlled call acceptance.
+
+The listener's `on_inbound_ring` hook transferred responsibility for the
+call-init ACK to the answer sequence. When that sequence takes the call,
+the listener must skip its own ACK. The two ACKs race and the panel rejects
+them.

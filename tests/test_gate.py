@@ -58,6 +58,21 @@ async def bridge(monitor):
         yield instance
 
 
+@pytest.mark.parametrize("probe", ["async_camera_image", "stream_source"])
+async def test_camera_probe(bridge, monitor, monkeypatch, probe: str) -> None:
+    """An unsolicited HA camera refresh must leave the gate usable."""
+    bridge.vip_config["user-parameters"]["entrance-address-book"] = [_door(_FIRST)]
+
+    forwarded = bridge.hass.config_entries.async_forward_entry_setups.call_args.args[1]
+
+    if "camera" in forwarded:
+        await _probe_camera(bridge, monkeypatch, probe)
+
+    assert await _press(await _entity(bridge, _FIRST)) == "submitted"
+    assert _targets(monitor) == [_FIRST]
+    assert "camera" not in forwarded
+
+
 async def test_ring_then_press(bridge, monitor, monkeypatch) -> None:
     """A ring notification needs immediate access to the shared registration."""
     bridge.vip_config["user-parameters"]["entrance-address-book"] = [_door(_FIRST)]
@@ -434,6 +449,18 @@ async def test_keepalive_expiry(bridge, monitor, monkeypatch) -> None:
         assert await _press(await _entity(bridge, _FIRST)) == "busy_keepalive"
 
     assert not _relay_frames(monitor, _FIRST)
+
+
+async def _probe_camera(bridge, monkeypatch, probe: str) -> None:
+    async def _start(*args):
+        bridge.stream._session = Mock(active=True, stop=AsyncMock())
+
+    monkeypatch.setattr(bridge.stream, "async_get_image", _start)
+    monkeypatch.setattr(bridge.stream, "async_stream_source", _start)
+
+    entities = []
+    await camera.async_setup_entry(bridge.hass, bridge.entry, entities.extend)
+    await getattr(entities[0], probe)()
 
 
 def _change_owner(bridge, reason: str, monkeypatch) -> None:

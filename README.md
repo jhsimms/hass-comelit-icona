@@ -44,7 +44,7 @@ A duplicate raises a service error with reason `duplicate_suppressed`.
 
 The local listener sends `comelit_intercom_doorbell` events. A ring leaves
 the channel free for a gate press from a notification. It never starts a
-video preview. Manual camera requests can still occupy the channel.
+video preview. Home Assistant leaves the camera platform unloaded.
 If the local connection drops, the listener can miss calls.
 
 ## Credits
