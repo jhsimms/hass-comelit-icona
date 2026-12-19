@@ -4,6 +4,8 @@ import struct
 
 from .protocol import MessageType
 
+STAMP_STRIDE = 4  # Reserve the seed and three TAP wire stamps.
+
 _HEADER = struct.Struct("<HI")
 _SIZE = struct.Struct(">H")
 _TRAILER = struct.Struct("<4s10s10s")

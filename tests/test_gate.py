@@ -30,6 +30,9 @@ from custom_components.comelit_intercom import (
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _RING = bytes.fromhex("c018 04030201 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
+_FROZEN_TIME = 0xFFFFFFFE
+_STAMP = slice(2, 6)
+_DISTINCT_STAMPS = 10
 _FIRST = "SB100001"
 _SECOND = "SB100002"
 _TAP_COUNT = 6
@@ -111,6 +114,23 @@ async def test_ring_metadata(bridge, platform) -> None:
         instance._trigger_event.assert_called_once_with("ring", local)
     else:
         assert instance.extra_state_attributes == local
+
+
+async def test_stamps(monitor, monkeypatch) -> None:
+    """Two presses and a renewal can occur in the same second across a wrap."""
+    monkeypatch.setattr(coordinator, "time", Mock(time=Mock(return_value=_FROZEN_TIME)))
+
+    books = monitor.vip["user-parameters"]
+    books["opendoor-address-book"].append(_door(_SECOND))
+    books["opendoor-actions"] = [{"action": "peer", **_door(addr)} for addr in (_FIRST, _SECOND)]
+
+    async with _loaded() as instance:
+        await (await _entity(instance, _FIRST)).async_press()
+        await _renew_locked(instance)
+        await (await _entity(instance, _SECOND)).async_press()
+
+    # Each registration uses init and ACK stamps. Each TAP uses three more.
+    assert len({frame[_STAMP] for frame in monitor.control}) == _DISTINCT_STAMPS
 
 
 async def test_duplicate_names(monitor) -> None:

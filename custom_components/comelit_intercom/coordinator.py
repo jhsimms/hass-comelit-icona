@@ -8,6 +8,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -28,6 +29,7 @@ from .icona.channels import Channel, ChannelType, ViperMessageId
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.ctpp import ctpp_init_sequence
 from .icona.exceptions import ComelitError
+from .icona.tap_door import STAMP_STRIDE
 from .opener import (
     Command,
     NotSentReason,
@@ -227,12 +229,17 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ctpp = await client.open_channel(_CTPP, ChannelType.CTPP, extra_data=our_addr)
         await client.open_channel("CSPB", ChannelType.CSPB)
 
-        ts = int(time.time()) & _STAMP_MASK
+        self._stamps = count(int(time.time()), STAMP_STRIDE)
+
+        ts = self._next_seed()
         await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
         self._ctpp_init_ts = ts
         self._gate_channel = ctpp
         _LOGGER.info("Shared CTPP opened for VIP events (%s, ts=0x%08X)", our_addr, ts)
         return ts
+
+    def _next_seed(self) -> int:
+        return next(self._stamps) & _STAMP_MASK
 
     def _start_keepalive(self) -> None:
         """(Re)start the periodic keepalive loop.
@@ -303,7 +310,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         apt = self.vip_config.get("apt-address", "")
         sub = self.vip_config.get("apt-subaddress", 0)
-        ts = int(time.time()) & _STAMP_MASK
+        ts = self._next_seed()
         await ctpp_init_sequence(client, ctpp, apt, sub, f"{apt}{sub}", ts)
         self._ctpp_init_ts = ts
 
@@ -447,7 +454,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if reason := self._blocked(press):
             return Outcome(Status.NOT_SENT, reason)
 
-        planned = command_for(self.vip_config, press.target, int(time.time()))
+        planned = command_for(self.vip_config, press.target, self._next_seed())
         command = decide(press.pressed, self._last_attempt.get(press.target), planned)
 
         if isinstance(command, Outcome):
