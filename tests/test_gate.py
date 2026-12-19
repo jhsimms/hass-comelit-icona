@@ -35,6 +35,7 @@ _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _RING = bytes.fromhex("c018 04030201 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
 _ALERT = bytes.fromhex("6018 04030201 0001 ffffffff") + b"B100001\0SB0000011\0"
 _MISSED = bytes.fromhex("4018 04030201 0000 ffffffff") + b"B100001\0SB0000011\0"
+_FLOOD = 256
 _CYCLES = 64
 _REBOOT = bytes.fromhex("ef01 0300 02000000")
 _LE_ID = struct.Struct("<Hxx")
@@ -137,6 +138,27 @@ async def test_replay(bridge) -> None:
     await bridge._reconnect_shared()
     await bridge._listener._process_message(_RING)
     bridge.hass.bus.async_fire.assert_called_once()
+
+
+async def test_cspb_flood(bridge, monitor, caplog) -> None:
+    """An idle secondary channel must not cost the owner a ring."""
+    caplog.set_level(logging.DEBUG)
+
+    client = bridge.shared_client
+    secondary = client.get_channel("CSPB")
+
+    for _ in range(_FLOOD):
+        monitor.inject(TOKEN.encode(), secondary.server_channel_id)
+
+    monitor.inject(_RING, bridge._gate_channel.server_channel_id)
+    await _until(lambda: bridge.hass.bus.async_fire.called or not client.connected)
+    assert client.connected and bridge.shared_client is client
+    bridge.hass.bus.async_fire.assert_called_once()
+    assert secondary.response_queue.empty()
+
+    await bridge.async_shutdown()
+    assert caplog.messages.count(f"Discarded {_FLOOD} unread CSPB frames") == 1
+    assert TOKEN not in caplog.text
 
 
 async def test_renewals(bridge, monitor, monkeypatch) -> None:

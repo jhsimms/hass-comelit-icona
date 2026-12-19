@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import struct
 from collections.abc import Awaitable
@@ -30,6 +31,7 @@ CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 10
 IDLE_TIMEOUT = 300
 
+_LOGGER = logging.getLogger(__name__)
 _CLOSE_SECONDS = 1.0
 _MAX_ID = 0xFFFF
 
@@ -142,6 +144,9 @@ class IconaBridgeClient:
             channel.is_open = False
             channel.open_event.set()
             channel.response_queue.shutdown(immediate=True)
+
+            if channel.discarded:
+                _LOGGER.debug("Discarded %d unread CSPB frames", channel.discarded)
 
     def register_placeholder_channel(self, name: str) -> Channel:
         """Reserve a channel for a device-initiated open."""
@@ -280,7 +285,7 @@ class IconaBridgeClient:
     async def _dispatch(self, identifier: int, body: bytes) -> None:
         if identifier:
             if channel := self._by_id(identifier):
-                channel.response_queue.put_nowait(body)
+                channel.receive(body)
             return
 
         if len(body) < _CONTROL.size:
