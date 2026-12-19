@@ -10,7 +10,7 @@ import struct
 from collections.abc import Callable
 
 from .channels import Channel, ChannelType
-from .const import is_verbose_logging
+from .const import initial_request_id, is_verbose_logging
 from .exceptions import ConnectionComelitError, ProtocolError
 from .protocol import (
     HEADER_SIZE,
@@ -43,7 +43,7 @@ class IconaBridgeClient:
         self.port = port
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._request_id = 8000 + int(asyncio.get_event_loop().time() * 10) % 1000
+        self._request_id = initial_request_id(asyncio.get_event_loop().time())
         self._sequence = 0
 
         self._channels: dict[str, Channel] = {}

@@ -18,6 +18,8 @@ from .icona.const import (
     set_verbose_logging,
 )
 
+type ComelitConfigEntry = ConfigEntry[ComelitDataUpdateCoordinator]
+
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
@@ -26,22 +28,10 @@ PLATFORMS: list[Platform] = [
     Platform.SENSOR,
 ]
 
-# Config entry with the coordinator attached as runtime_data.
-type ComelitConfigEntry = ConfigEntry[ComelitDataUpdateCoordinator]
-
-
-async def _async_update_options(hass: HomeAssistant, entry: ComelitConfigEntry) -> None:
-    """Apply options that can change at runtime (verbose logging, audio)."""
-    set_verbose_logging(entry.options.get(CONF_VERBOSE_LOGGING, False))
-    set_audio_enabled(entry.options.get(CONF_ENABLE_AUDIO, True))
-
 
 async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> bool:
-    """Set up Comelit from a config entry."""
-    # Apply verbose (protocol/video/audio) debug logging + audio-stream
-    # toggle per the options.
-    set_verbose_logging(entry.options.get(CONF_VERBOSE_LOGGING, False))
-    set_audio_enabled(entry.options.get(CONF_ENABLE_AUDIO, True))
+    """Load the address book before creating buttons so each has a stable target."""
+    await _async_update_options(hass, entry)
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
 
     coordinator = ComelitDataUpdateCoordinator(hass, entry)
@@ -78,3 +68,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> 
     # registration on the device).
     await coordinator.async_stop_shared()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def _async_update_options(hass: HomeAssistant, entry: ComelitConfigEntry) -> None:
+    set_verbose_logging(entry.options.get(CONF_VERBOSE_LOGGING, False))
+    set_audio_enabled(entry.options.get(CONF_ENABLE_AUDIO, True))

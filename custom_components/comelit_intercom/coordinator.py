@@ -27,7 +27,7 @@ from .const import (
     UPDATE_INTERVAL,
 )
 from .events import address_matches, signal_snapshot
-from .icona.channels import Channel, ChannelType
+from .icona.channels import Channel, ChannelType, ViperMessageId
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.ctpp import _VIP_ACK_TS_INCR, ctpp_init_sequence
 from .icona.exceptions import ComelitError
@@ -107,6 +107,17 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             serial_number=self.server_info.get("serial-code"),
         )
 
+    async def async_stop_shared(self) -> None:
+        """Disconnect the shared client (on unload)."""
+        self._shutdown = True
+        self._cancel_keepalive()
+
+        if self.events_manager is not None:
+            with contextlib.suppress(Exception):
+                await self.events_manager.async_detach_local()
+
+        await self._drop_shared()
+
     async def async_open(self, target: Opener) -> Outcome:
         """Submit one pulse on the registration that existed at press time."""
         press = self._capture_press(target)
@@ -115,23 +126,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return Outcome.NOT_SENT
 
         return await self._execute(press)
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        try:
-            await self.client.connect()
-
-            if await self.client.authenticate(self.token) != _GRANTED:
-                raise ConfigEntryAuthFailed("Authentication failed")
-
-            await self._load_server_info()
-
-            return await self._load_config()
-        except ConfigEntryAuthFailed:
-            raise
-        except Exception as err:
-            raise UpdateFailed("Failed to query monitor") from err
-        finally:
-            await self.client.shutdown()
 
     # --- shared connection lifecycle ----------------------------------------
 
@@ -291,7 +285,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._start_keepalive()
 
     async def _authenticate(self, client: SharedIconaClient) -> None:
-        """Authenticate the shared client via an inline UAUT access request."""
         ua = await client.open_channel("UAUT", ChannelType.UAUT)
 
         resp = await client.send_json(
@@ -300,14 +293,12 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "message": "access",
                 "user-token": self.token,
                 "message-type": "request",
-                "message-id": 2,
+                "message-id": ViperMessageId.UAUT,
             },
         )
 
         if resp.get("response-code") != _GRANTED:
-            raise ConfigEntryAuthFailed(
-                "Shared client authentication failed"
-            )
+            raise ConfigEntryAuthFailed("Shared client authentication failed")
 
     async def _open_ctpp_channels(self, client: SharedIconaClient) -> int:
         """Open CTPP + CSPB and run the full CTPP init handshake.
@@ -443,17 +434,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         finally:
             self._reconnecting = False
 
-    async def async_stop_shared(self) -> None:
-        """Disconnect the shared client (on unload)."""
-        self._shutdown = True
-        self._cancel_keepalive()
-
-        if self.events_manager is not None:
-            with contextlib.suppress(Exception):
-                await self.events_manager.async_detach_local()
-
-        await self._drop_shared()
-
     def _init_connection(self) -> None:
         self._shared_client: SharedIconaClient | None = None
         self._ctpp_lock = asyncio.Lock()
@@ -577,3 +557,20 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
 
             await press.client.send_binary(press.channel, frame)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        try:
+            await self.client.connect()
+
+            if await self.client.authenticate(self.token) != _GRANTED:
+                raise ConfigEntryAuthFailed("Authentication failed")
+
+            await self._load_server_info()
+
+            return await self._load_config()
+        except ConfigEntryAuthFailed:
+            raise
+        except Exception as err:
+            raise UpdateFailed("Failed to query monitor") from err
+        finally:
+            await self.client.shutdown()
