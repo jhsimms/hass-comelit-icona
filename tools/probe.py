@@ -24,7 +24,9 @@ from icona.ctpp import RENEWAL_INTERVAL, open_control, stamps
 from icona.exceptions import ComelitError
 from icona.protocol import is_json_body
 from icona.vip_listener import (
+    ACTION_IN_ALERTING,
     PREFIX_CALL_INIT,
+    PREFIX_VIP_EVENT,
     REGISTRATION_TIMEOUT,
     CallHistory,
     VipEventListener,
@@ -226,8 +228,14 @@ def _classification(channel: str, frame: dict | None) -> str:
     if not frame:
         return "unrecognized"
 
+    caller = frame["wire_caller"] or "unknown"
+
     if frame["prefix"] == PREFIX_CALL_INIT:
-        return _TAGS.get(frame["call_tag"], "unrecognized")
+        tag = _TAGS.get(frame["call_tag"])
+        return f"{tag} caller={caller}" if tag else "unrecognized"
+
+    if (frame["prefix"], frame["action"]) == (PREFIX_VIP_EVENT, ACTION_IN_ALERTING):
+        return f"ring caller={caller}"
 
     return "other"
 

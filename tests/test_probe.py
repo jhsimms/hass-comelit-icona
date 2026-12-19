@@ -29,6 +29,7 @@ _FLAGS = slice(6, 10)
 _CLOSE = bytes.fromhex("ef01")
 _OPEN = bytes.fromhex("cdab0100")
 _RING = bytes.fromhex("c018 01020304 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
+_ALERT = bytes.fromhex("6018 01020304 0001 ffffffff") + b"00000100\0SB0000011\0"
 _UNKNOWN = _RING.replace(b"PP", b"XX")
 _BAD_STAMP = bytes.fromhex("0018 01020304 0000")
 _SHORT = 0.01
@@ -79,6 +80,24 @@ async def test_safe_report(probe, monitor, capsys) -> None:
     assert "ACK accepted" in out and "renewal accepted" in out
     assert "opcode=0x1800 action=0x0000 stamp=0x" in out
     _assert_read_only(monitor)
+
+
+@pytest.mark.parametrize(("frame", "expected"), [
+    (_RING, "ring PP caller=SB100001"),
+    (_RING.replace(b"PP", b"FF"), "ring FF caller=SB100001"),
+    (_RING.replace(b"SB100001", b"B100001"), "ring PP caller=B100001"),
+    (_ALERT, "ring caller=00000100"),
+])
+def test_caller(probe, frame, expected) -> None:
+    """Floor calls can carry the entrance address even when HA reroutes them."""
+    assert expected in probe._frame_line("CTPP", frame)
+
+
+def test_caller_redaction(probe) -> None:
+    """An unbounded address search could print a prefix of a token."""
+    line = probe._frame_line("CTPP", _RING.replace(b"SB100001", TOKEN.encode()))
+    assert "caller=unknown" in line and "ababab" not in line
+    assert "caller=" not in probe._frame_line("CTPP", _UNKNOWN)
 
 
 async def test_probe_traffic(probe, monitor, monkeypatch, capsys) -> None:

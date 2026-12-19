@@ -86,6 +86,7 @@ def parse_ctpp_message(data: bytes) -> dict | None:
         "action": _ACTION.unpack_from(data)[0],
         "flags": _FLAGS.unpack_from(data)[0] if len(data) >= _FLAGS.size else None,
         "addresses": [part.decode("ascii") for part in _ADDR_RE.findall(data[MIN_MSG_SIZE:])],
+        "wire_caller": _wire_caller(data, marker),
         "call_tag": data[marker - _TAG_SIZE : marker] if marker >= MIN_MSG_SIZE + _TAG_SIZE else None,
     }
 
@@ -315,6 +316,16 @@ def _describe_reply(msg: dict, result: str) -> str:
         f"reply opcode=0x{msg['prefix']:04X} action=0x{msg['action']:04X} "
         f"stamp=0x{msg['timestamp']:08X} {result}"
     )
+
+
+def _wire_caller(data: bytes, marker: int) -> str | None:
+    if marker < MIN_MSG_SIZE:
+        return None
+
+    # A substring match could expose a credential prefix in a malformed frame.
+    caller, separator, _ = data[marker + len(_MARKER):].partition(b"\0")
+
+    return caller.decode("ascii") if separator and _ADDR_RE.fullmatch(caller) else None
 
 
 def _extract_caller(addresses: list[str], our_apt: str) -> str:
