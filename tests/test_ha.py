@@ -27,6 +27,7 @@ _MAC = "00:25:29:ab:cd:ef"
 _RAW_MAC = "002529ABCDEF"
 _DATA = {"host": HOST, "token": TOKEN}
 _WAIT_LIMIT = 0.3
+_RELAY_COUNT = 5
 _LAST = -1
 _GATE_ID = f"{SERIAL}_door_SB100001_1"
 
@@ -265,6 +266,24 @@ async def test_partial_message(hass, monitor) -> None:
 
     with pytest.raises(HomeAssistantError, match="1 of 5 relay frames"):
         await hass.services.async_call("button", "press", {"entity_id": gate}, blocking=True)
+
+
+async def test_last_drain(hass, monitor) -> None:
+    """The last enqueue can succeed while the transport still loses the pulse."""
+    entry = await _create(hass)
+    gate = entity_registry.async_get(hass).async_get_entity_id("button", DOMAIN, _GATE_ID)
+
+    def _fail_last():
+        if sum(b"SB100001" in frame for frame in monitor.control) == _RELAY_COUNT:
+            raise ConnectionResetError
+
+    monitor.writer.drain.side_effect = _fail_last
+
+    with pytest.raises(HomeAssistantError, match="final transfer failed") as error:
+        await hass.services.async_call("button", "press", {"entity_id": gate}, blocking=True)
+
+    assert "5 of 5" not in str(error.value)
+    assert entry.runtime_data.last_outcome.status == "partial"
 
 
 async def test_service_disconnected(hass) -> None:

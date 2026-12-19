@@ -169,6 +169,9 @@
     },
     "book_changed": {
       "message": "The address book changed before the first relay write. The request was dropped."
+    },
+    "final_drain": {
+      "message": "All relay frames entered the send buffer, but the final transfer failed. The gate may have moved. Check the gate before pressing again."
     }
   }
 }

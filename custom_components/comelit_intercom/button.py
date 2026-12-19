@@ -64,6 +64,9 @@ def _identifier(coordinator: ComelitDataUpdateCoordinator, target: Opener) -> st
 
 def _failure(outcome: Outcome) -> HomeAssistantError:
     if outcome.status is Status.PARTIAL:
+        if outcome.frames_written == outcome.frames_total:
+            return HomeAssistantError(translation_domain=DOMAIN, translation_key="final_drain")
+
         return HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="partial_write",
