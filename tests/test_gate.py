@@ -19,6 +19,7 @@ from homeassistant.exceptions import (
 
 from custom_components import comelit_intercom as integration
 from custom_components.comelit_intercom import (
+    binary_sensor,
     button,
     camera,
     coordinator,
@@ -30,6 +31,8 @@ from custom_components.comelit_intercom.icona import client as transport
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _RING = bytes.fromhex("c018 04030201 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
+_ALERT = bytes.fromhex("6018 04030201 0001 ffffffff") + b"B100001\0SB0000011\0"
+_MISSED = bytes.fromhex("4018 04030201 0000 ffffffff") + b"B100001\0SB0000011\0"
 _FROZEN_TIME = 0xFFFFFFFE
 _STAMP = slice(2, 6)
 _DISTINCT_STAMPS = 10
@@ -90,6 +93,40 @@ async def test_unknown_call_tag(bridge, caplog) -> None:
     assert caplog.messages == [f"Unrecognized opcode 0x18C0 length {len(frame)}"]
     assert caplog.records[0].levelno == logging.WARNING
     bridge.hass.bus.async_fire.assert_not_called()
+
+
+@pytest.mark.parametrize("factory", [sensor.ComelitRingCountSensor, sensor.ComelitLastRingSensor,
+                                     binary_sensor.ComelitRingingSensor])
+async def test_missed(bridge, factory, monkeypatch) -> None:
+    """Counting the missed event would double every unanswered call."""
+    monkeypatch.setattr(binary_sensor, "async_call_later", Mock())
+
+    instance = factory(bridge)
+    instance.async_write_ha_state = Mock()
+    instance._handle_ring({"event_type": "ring"})
+    instance._handle_ring({"event_type": "missed_call"})
+    instance.async_write_ha_state.assert_called_once()
+
+
+async def test_floor(bridge) -> None:
+    """The panel address alone would misroute a floor alert to the entrance."""
+    listener = bridge.events_manager._local
+    await listener._process_message(_RING.replace(b"PP", b"FF"))
+    await listener._process_message(_ALERT)
+    await listener._process_message(_MISSED)
+
+    events = [call.args[1] for call in bridge.hass.bus.async_fire.call_args_list]
+    assert [(item["event_type"], item["caller"]) for item in events] == [
+        ("ring", "SB000001"), ("missed_call", "SB000001")
+    ]
+
+
+async def test_replay(bridge) -> None:
+    """Retransmission after a reconnect must not notify the owner twice."""
+    await bridge.events_manager._local._process_message(_RING)
+    await bridge._reconnect_shared()
+    await bridge.events_manager._local._process_message(_RING)
+    bridge.hass.bus.async_fire.assert_called_once()
 
 
 async def test_ring_then_press(bridge, monitor, monkeypatch) -> None:

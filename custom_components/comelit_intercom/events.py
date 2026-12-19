@@ -15,7 +15,7 @@ from .const import (
     EVENT_DOORBELL,
 )
 from .icona.client import IconaBridgeClient
-from .icona.vip_listener import VipEventListener
+from .icona.vip_listener import CallHistory, VipEventListener
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +70,8 @@ class ComelitEventsManager:
         self._local: VipEventListener | None = None
         self._source = SOURCE_NONE
         self._paused_for_video = False
+
+        self._history = CallHistory()
 
     @property
     def source(self) -> str:
@@ -179,4 +181,5 @@ class ComelitEventsManager:
             vip.get("apt-subaddress", 0),
             self._handle_ring,
             init_ts=self.coordinator.ctpp_init_ts,
+            history=self._history,
         )

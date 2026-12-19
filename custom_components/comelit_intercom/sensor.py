@@ -116,7 +116,9 @@ class ComelitLastRingSensor(RestoreSensor):
 
     @callback
     def _handle_ring(self, payload: dict[str, Any]) -> None:
-        """Record the ring time and call metadata."""
+        if payload.get("event_type", "ring") != "ring":
+            return
+
         self._value = dt_util.utcnow()
         self._attr_extra_state_attributes = ring_attributes(payload)
         self.async_write_ha_state()
@@ -159,8 +161,10 @@ class ComelitRingCountSensor(RestoreSensor):
         )
 
     @callback
-    def _handle_ring(self, _payload: dict[str, Any]) -> None:
-        """Increment on each ring."""
+    def _handle_ring(self, payload: dict[str, Any]) -> None:
+        if payload.get("event_type", "ring") != "ring":
+            return
+
         self._count += 1
         self.async_write_ha_state()
 

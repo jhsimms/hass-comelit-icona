@@ -9,6 +9,8 @@ import re
 import struct
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Literal
 
 from .client import IconaBridgeClient
 from .const import is_verbose_logging
@@ -49,6 +51,23 @@ _TAP_FLAGS = (0x0040, 0x002D)
 _ADDR_RE = re.compile(rb"(?:SB)?[0-9A-Fa-f]{6,9}")
 
 
+@dataclass(frozen=True)
+class Call:
+    """Keep the panel address separate from the actual floor caller."""
+
+    wire: str
+    caller: str
+    started: float
+
+
+@dataclass
+class CallHistory:
+    """Retain retransmission history across registration and socket changes."""
+
+    last: Call | None = None
+    fired: dict[tuple[str, str], float] = field(default_factory=dict)
+
+
 def parse_ctpp_message(data: bytes) -> dict | None:
     """Parse a binary CTPP message into its components (model-agnostic)."""
     if len(data) < MIN_MSG_SIZE:
@@ -85,7 +104,7 @@ class VipEventListener:
     """Listens for VIP ring events on the shared client's CTPP channel."""
 
     def __init__(self, client: IconaBridgeClient, apt_address: str, apt_subaddress: int,
-                 on_ring: Callable[[dict], None], init_ts: int) -> None:
+                 on_ring: Callable[[dict], None], init_ts: int, history: CallHistory) -> None:
         self._client = client
         self._apt = apt_address
         self._our_addr = f"{apt_address}{apt_subaddress}"
@@ -95,8 +114,7 @@ class VipEventListener:
         self._channel = None
         self._task: asyncio.Task | None = None
         self._running = False
-        self._last_fired: dict[str, float] = {}
-        self._last_ring_mono = 0.0
+        self._history = history
         self.restart_count = 0
 
     @property
@@ -181,16 +199,24 @@ class VipEventListener:
             await self._send_renewal_ack(msg["addresses"])
         elif msg["prefix"] == PREFIX_CALL_INIT or kind == (PREFIX_VIP_EVENT, ACTION_IN_ALERTING):
             await self._send_renewal_ack(msg["addresses"])
-            self._last_ring_mono = time.monotonic()
-            self._fire(msg["addresses"], "ring", msg.get("call_tag"))
+            self._ring(msg)
         elif kind == (PREFIX_VIDEO_EVENT, ACTION_IDLE):
-            self._missed_call(msg["addresses"])
+            self._missed_call()
 
-    def _missed_call(self, addresses: list[str]) -> None:
-        # A video teardown or registration can also end with an idle frame.
-        if self._last_ring_mono and 0 < time.monotonic() - self._last_ring_mono <= _MISSED_WINDOW:
-            self._last_ring_mono = 0.0
-            self._fire(addresses, "missed_call")
+    def _ring(self, msg: dict) -> None:
+        wire = _extract_caller(msg["addresses"], self._apt)
+        now = time.monotonic()
+        caller = _caller(msg["call_tag"], wire, self._apt, self._history.last, now)
+        self._history.last = Call(wire, caller, now)
+        self._fire(caller, "ring", now)
+
+    def _missed_call(self) -> None:
+        last, self._history.last = self._history.last, None
+
+        now = time.monotonic()
+
+        if last and now - last.started <= _MISSED_WINDOW:
+            self._fire(last.caller, "missed_call", now)
 
     def _resolve_ack_addresses(self, addresses: list[str]) -> tuple[str, str]:
         """Derive caller/callee for a renewal ACK from the message's own addresses.
@@ -241,24 +267,32 @@ class VipEventListener:
         except Exception:
             _LOGGER.warning("VIP: failed to send renewal ACK", exc_info=True)
 
-    def _fire(self, addresses: list[str], event_type: str, call_tag: bytes | None = None) -> None:
-        # On a 6741W the floor and entrance can share an address (issue #45).
-        caller = self._apt if call_tag == _FLOOR_TAG and self._apt else _extract_caller(addresses, self._apt)
-        key = f"{event_type}:{caller}"
+    def _fire(self, caller: str, event_type: Literal["ring", "missed_call"], now: float) -> None:
+        key = event_type, _canonical(caller)
 
-        now = time.monotonic()
-
-        if now - self._last_fired.get(key, -_DEDUP_WINDOW) < _DEDUP_WINDOW:
+        if now - self._history.fired.get(key, -_DEDUP_WINDOW) < _DEDUP_WINDOW:
             return
 
-        self._last_fired[key] = now
-        _LOGGER.info("VIP %s from %s", event_type, caller)
-        try:
-            self._on_ring(
-                {"caller": caller, "source": "local", "event_type": event_type}
-            )
-        except Exception:
-            _LOGGER.exception("Error in VIP event callback")
+        self._history.fired = {
+            name: stamp for name, stamp in self._history.fired.items() if now - stamp < _DEDUP_WINDOW
+        }
+        self._history.fired[key] = now
+        self._on_ring({"caller": caller, "source": "local", "event_type": event_type})
+
+
+def _canonical(address: str) -> str:
+    return address.removeprefix("S")
+
+
+def _caller(tag: bytes | None, wire: str, home: str, last: Call | None, now: float) -> str:
+    if tag == _FLOOR_TAG:
+        return home
+
+    if tag != _ENTRANCE_TAG and last and now - last.started < _DEDUP_WINDOW:
+        if not wire or _canonical(last.wire) == _canonical(wire):
+            return last.caller
+
+    return wire
 
 
 def _ignore_frame(data: bytes, msg: dict | None) -> bool:
