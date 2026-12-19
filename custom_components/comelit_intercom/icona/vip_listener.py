@@ -7,6 +7,7 @@ import logging
 import re
 import struct
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
@@ -43,6 +44,7 @@ _MISSED_WINDOW = 45.0
 _ENTRANCE_TAG = b"PP"
 _FLOOR_TAG = b"FF"
 _MARKER = bytes.fromhex("ffffffff")
+_APARTMENT_PREFIX_LENGTH = 6
 _TAG_SIZE = len(_FLOOR_TAG)
 _INIT_PREFIX = struct.pack("<H", PREFIX_CALL_INIT)
 _TAP_FLAGS = (0x0040, 0x002D)
@@ -85,20 +87,6 @@ def parse_ctpp_message(data: bytes) -> dict | None:
         "addresses": [part.decode("ascii") for part in _ADDR_RE.findall(data[MIN_MSG_SIZE:])],
         "call_tag": data[marker - _TAG_SIZE : marker] if marker >= MIN_MSG_SIZE + _TAG_SIZE else None,
     }
-
-
-def _extract_caller(addresses: list[str], our_apt: str) -> str:
-    """Pick the caller (doorbell) address from a message's addresses.
-
-    Prefer the first address that isn't our own apartment; fall back to the
-    first address found. Mirrors the old local_events heuristic so the caller
-    passed to ``address_matches`` identifies the entrance/panel that rang.
-    """
-    our_prefix = our_apt[:6] if our_apt else ""
-    for a in addresses:
-        if a and (not our_prefix or not a.upper().startswith(our_prefix.upper())):
-            return a
-    return addresses[0] if addresses else ""
 
 
 class VipEventListener:
@@ -204,26 +192,22 @@ class VipEventListener:
             self._fire(last.caller, "missed_call", now)
 
     def _resolve_ack_addresses(self, addresses: list[str]) -> tuple[str, str]:
-        """Derive caller/callee for a renewal ACK from the message's own addresses.
+        # A renewal can name a different apartment from the JSON configuration.
+        # The full wire address repeats while the base appears once.
+        counts = Counter(addresses)
 
-        The device embeds its own binary VIP address in the renewal, which can
-        DIFFER from the apt-address the JSON config API returns (e.g. binary
-        SB000003 vs config SB000006). If we ACK with the config address the
-        device rejects it and stops pushing events, dropping the connection
-        every renewal cycle (~120s). The full address (base + subaddress digit)
-        appears twice and the base once, so we return (caller=full, callee=base),
-        falling back to the config addresses when the shape doesn't match.
-        """
-        if len(addresses) >= 2:
-            counts = {a: addresses.count(a) for a in set(addresses)}
-            repeated = [a for a, n in counts.items() if n >= 2]
-            solo = [a for a, n in counts.items() if n == 1]
-            if repeated and solo:
-                return repeated[0], solo[0]
-            sorted_unique = sorted(set(addresses), key=len, reverse=True)
-            if len(sorted_unique) >= 2:
-                return sorted_unique[0], sorted_unique[-1]
-        return self._our_addr, self._apt
+        if len(counts) <= 1:
+            return self._our_addr, self._apt
+
+        full = next((address for address, n in counts.items() if n > 1), None)
+        base = next((address for address, n in counts.items() if n == 1), None)
+
+        if full and base:
+            return full, base
+
+        ordered = sorted(counts, key=len, reverse=True)
+
+        return ordered[0], ordered[-1]
 
     async def _send_renewal_ack(self, addresses: list[str]) -> None:
         caller, callee = self._resolve_ack_addresses(addresses)
@@ -244,6 +228,16 @@ class VipEventListener:
         }
         self._history.fired[key] = now
         self._on_ring({"caller": caller, "source": "local", "event_type": event_type})
+
+
+def _extract_caller(addresses: list[str], our_apt: str) -> str:
+    home = our_apt[:_APARTMENT_PREFIX_LENGTH].upper()
+
+    for address in addresses:
+        if not home or not address.upper().startswith(home):
+            return address
+
+    return addresses[0] if addresses else ""
 
 
 def _canonical(address: str) -> str:
