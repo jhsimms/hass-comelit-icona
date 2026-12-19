@@ -46,6 +46,7 @@ class _Press:
 
 _LOGGER = logging.getLogger(__name__)
 _COMMAND_SECONDS = 2.0
+_POLL_SECONDS = 20.0
 _TAP_SETTLE_SECONDS = 0.20
 _CTPP = "CTPP"
 _STAMP_MASK = 0xFFFFFFFF
@@ -560,6 +561,15 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
+            async with asyncio.timeout(_POLL_SECONDS):
+                return await self._poll()
+        except ConfigEntryAuthFailed:
+            raise
+        except Exception as err:
+            raise UpdateFailed("Failed to query monitor") from err
+
+    async def _poll(self) -> dict[str, Any]:
+        try:
             await self.client.connect()
 
             if await self.client.authenticate(self.token) != _GRANTED:
@@ -568,9 +578,5 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._load_server_info()
 
             return await self._load_config()
-        except ConfigEntryAuthFailed:
-            raise
-        except Exception as err:
-            raise UpdateFailed("Failed to query monitor") from err
         finally:
             await self.client.shutdown()

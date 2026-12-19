@@ -35,6 +35,8 @@ class ChannelData:
 
 
 _CONNECT_SECONDS = 10.0
+_READ_SECONDS = 10.0
+_CLOSE_SECONDS = 1.0
 _AUTH_FAILURE = 500
 _COMMAND_SEQUENCE = 1
 _OPEN_SEQUENCE = 2
@@ -68,11 +70,25 @@ class IconaBridgeClient:
         )
 
     async def shutdown(self) -> None:
-        """Close the connection"""
-        if self.writer:
-            self.writer.close()
-            await self.writer.wait_closed()
-            self.logger.info("Connection closed")
+        """Discard channel IDs before waiting for the old socket to close."""
+        self.open_channels.clear()
+        writer, self.writer = self.writer, None
+        self.reader = None
+
+        if writer is None:
+            return
+
+        writer.close()
+
+        if asyncio.current_task().cancelling():
+            writer.transport.abort()
+            return
+
+        try:
+            async with asyncio.timeout(_CLOSE_SECONDS):
+                await writer.wait_closed()
+        except OSError:
+            writer.transport.abort()
 
     async def authenticate(self, token: str) -> int:
         """Check the paired token and return the monitor's access status."""
@@ -123,6 +139,10 @@ class IconaBridgeClient:
         await self.writer.drain()
 
     async def _read_response(self) -> dict | None:
+        async with asyncio.timeout(_READ_SECONDS):
+            return await self._read_packet()
+
+    async def _read_packet(self) -> dict | None:
         header = await self.reader.readexactly(HEADER_SIZE)
         length, request_id = _RESPONSE_HEADER.unpack(header)
 

@@ -9,10 +9,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from conftest import HOST, TOKEN
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 
 from custom_components import comelit_intercom as integration
-from custom_components.comelit_intercom import button, coordinator
+from custom_components.comelit_intercom import button, comelit_client, coordinator
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _FIRST = "SB100001"
@@ -204,6 +208,41 @@ async def test_button_name(bridge) -> None:
     assert opener.name == "Open Gate"
     assert opener.has_entity_name
     assert "lock" not in integration.PLATFORMS
+
+
+async def test_poll_stall(monitor, monkeypatch) -> None:
+    """TCP acceptance cannot establish that setup will ever finish."""
+    monkeypatch.setattr(coordinator, "_POLL_SECONDS", _DEADLINE)
+    monkeypatch.setattr(monitor, "_responses", lambda body: ())
+
+    with pytest.raises(ConfigEntryNotReady):
+        await asyncio.wait_for(integration.async_setup_entry(Mock(is_stopping=False), _entry()), _WAIT_LIMIT)
+
+    monitor.writer.close.assert_called_once()
+
+
+async def test_poll_reset(bridge, monitor, monkeypatch) -> None:
+    """After a reset the next access must open its own UAUT channel."""
+    with monkeypatch.context() as fault:
+        fault.setattr(monitor, "_json", Mock(side_effect=ConnectionResetError))
+        await bridge.async_refresh()
+        assert not bridge.last_update_success
+
+    first = len(monitor.frames)
+    await bridge.async_refresh()
+    assert b"UAUT" in monitor.frames[first]
+    assert bridge.last_update_success
+
+
+async def test_poll_close(monitor, monkeypatch) -> None:
+    """A peer can stop responding during cancellation cleanup."""
+    monkeypatch.setattr(comelit_client, "_CLOSE_SECONDS", _DEADLINE)
+
+    client = comelit_client.IconaBridgeClient(HOST)
+    await client.connect()
+    monitor.writer.wait_closed.side_effect = asyncio.Event().wait
+    await asyncio.wait_for(client.shutdown(), _WAIT_LIMIT)
+    monitor.writer.transport.abort.assert_called_once()
 
 
 def _door(address: str) -> dict:
