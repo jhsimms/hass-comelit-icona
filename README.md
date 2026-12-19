@@ -17,7 +17,12 @@ the token in its configuration. Protect your backups.
 
 Setup requires an apartment address, a subaddress and a hardware ID.
 The integration uses the monitor’s serial number when available and falls
-back to its MAC address. If the host changes, choose **Reconfigure** and
+back to its MAC address. If the monitor omits its MAC, use DHCP discovery
+or enter the MAC during setup. A matching DHCP lease updates the host
+and reloads the entry. Use a trusted network because the client relies on
+the lease when the monitor supplies neither identifier.
+
+To move the entry by hand, choose **Reconfigure** and
 enter the new host and the token. Home Assistant keeps the same entities
 and rejects a different monitor. Check the host first. The monitor receives
 the token before it reports its ID.

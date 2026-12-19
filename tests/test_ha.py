@@ -23,6 +23,8 @@ from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from custom_components.comelit_intercom import binary_sensor
 from custom_components.comelit_intercom.const import DOMAIN
 
+_MAC = "00:25:29:ab:cd:ef"
+_RAW_MAC = "002529ABCDEF"
 _DATA = {"host": HOST, "token": TOKEN}
 _WAIT_LIMIT = 0.3
 _LAST = -1
@@ -169,6 +171,36 @@ async def test_identity_mac(hass, monitor) -> None:
     assert entry.unique_id == "00:25:29:ab:cd:ef"
 
 
+@pytest.mark.parametrize("source", ["dhcp", "user", "server"])
+@pytest.mark.parametrize("serial", [None, SERIAL])
+async def test_mac_fallback(hass, monitor, source, serial) -> None:
+    """A new lease must find the original entry even when a serial took priority."""
+    monitor.info = {"serial-code": serial}
+
+    if source == "server":
+        monitor.info["mac"] = _RAW_MAC
+
+    entry = await _configure_mac(hass, source)
+    assert entry.unique_id == (serial or _MAC)
+    assert entry.data == {**_DATA, "mac": _MAC}
+    assert entry.runtime_data.registered
+
+    result = await _discover(hass, MOVED)
+    assert result.get("reason") == "already_configured"
+    await hass.async_block_till_done()
+    await entry.runtime_data._start_task
+    assert entry.runtime_data.host == MOVED and entry.runtime_data.registered
+    assert entry.data["mac"] == _MAC
+
+
+async def test_mac_fallback_invalid(hass, monitor) -> None:
+    """Malformed input must never become the identity for a new monitor."""
+    flow = hass.config_entries.flow
+    form = await flow.async_init(DOMAIN, context={"source": "user"})
+    result = await flow.async_configure(form["flow_id"], {**_DATA, "mac": "invalid"})
+    assert result.get("errors") == {"base": "invalid_mac"}
+
+
 async def test_identity_missing(hass, monitor) -> None:
     """A host or model alone could identify a replacement monitor."""
     monitor.info = {"model": "MSVF"}
@@ -285,6 +317,30 @@ async def test_replace_credentials(hass, source) -> None:
     assert result["reason"] == f"{source}_successful"
     assert entry.data == _DATA
     assert entry.state is config_entries.ConfigEntryState.LOADED
+
+
+async def _configure_mac(hass, source):
+    flow = hass.config_entries.flow
+
+    if source == "dhcp":
+        form = await _discover(hass, HOST)
+    else:
+        form = await flow.async_init(DOMAIN, context={"source": "user"})
+
+    fields = {**_DATA, "mac": _RAW_MAC} if source == "user" else _DATA
+    result = await flow.async_configure(form["flow_id"], fields)
+    assert "result" in result, result.get("errors")
+    await hass.async_block_till_done()
+
+    entry = result["result"]
+    await entry.runtime_data._start_task
+
+    return entry
+
+
+async def _discover(hass, host):
+    discovery = DhcpServiceInfo(ip=host, hostname="monitor", macaddress=_RAW_MAC)
+    return await hass.config_entries.flow.async_init(DOMAIN, context={"source": "dhcp"}, data=discovery)
 
 
 async def _disable_rings(hass, entry):

@@ -12,6 +12,7 @@ from itertools import count
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_MAC
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.entity import DeviceInfo
@@ -187,7 +188,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         info = await client.get_server_info()
 
-        if monitor_id(info) != self.entry.unique_id:
+        if monitor_id(info, self.entry.data.get(CONF_MAC)) != self.entry.unique_id:
             raise ProtocolError("Monitor identity mismatch")
 
         self.server_info = info

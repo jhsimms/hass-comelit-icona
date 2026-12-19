@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.const import CONF_MAC
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     TextSelector,
@@ -26,7 +27,7 @@ from .const import (
 )
 from .icona.client import IconaBridgeClient
 from .icona.exceptions import ComelitError
-from .icona.identity import MonitorId, mac_id, monitor_id
+from .icona.identity import MonitorId, mac_id, monitor_id, monitor_mac
 from .opener import registration_config
 
 type _Step = Literal["user", "reauth_confirm", "reconfigure"]
@@ -36,6 +37,7 @@ class _Error(StrEnum):
     AUTH = "invalid_auth"
     CONNECT = "cannot_connect"
     IDENTITY = "missing_identity"
+    MAC = "invalid_mac"
     ADDRESS = "invalid_address"
 
 
@@ -61,6 +63,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Keep local notification and logging preferences per monitor."""
         return OptionsFlowHandler()
 
+    _discovered_mac: MonitorId | None = None
     _discovered_host: str | None = None
 
     async def async_step_dhcp(
@@ -69,9 +72,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Offer a discovered host without sending credentials."""
         self._discovered_host = discovery_info.ip
 
-        if identity := mac_id(discovery_info.macaddress):
-            await self.async_set_unique_id(identity)
-            self._abort_if_unique_id_configured()
+        self._discovered_mac = mac_id(discovery_info.macaddress)
+
+        if self._discovered_mac:
+            await self.async_set_unique_id(self._known_id(self._discovered_mac))
+            self._abort_if_unique_id_configured(updates={CONF_HOST: discovery_info.ip})
 
         return await self.async_step_user()
 
@@ -110,21 +115,48 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         host = entry.data[CONF_HOST] if entry else self._discovered_host
 
         if fields is None:
-            return self.async_show_form(step_id=step, data_schema=_schema(step, host))
+            return self._form(step, host)
 
         if step != "reauth_confirm":
             host = fields.get(CONF_HOST, "").strip()
 
-        token = fields.get(CONF_TOKEN, "")
+        raw_mac = entry.data.get(CONF_MAC) if entry else self._discovered_mac or fields.get(CONF_MAC)
 
+        if raw_mac and not mac_id(raw_mac):
+            return self._form(step, host, _Error.MAC)
+
+        return await self._submit(step, entry, host, fields.get(CONF_TOKEN, ""), mac_id(raw_mac))
+
+    async def _submit(
+        self, step: _Step, entry: config_entries.ConfigEntry | None, host: str | None,
+        token: str, fallback: MonitorId | None,
+    ) -> config_entries.ConfigFlowResult:
         result = await _validate(host, token)
 
         if isinstance(result, _Error):
-            return self.async_show_form(step_id=step, data_schema=_schema(step, host), errors={"base": result.value})
+            return self._form(step, host, result)
 
-        await self.async_set_unique_id(result)
+        if not host or not (identity := monitor_id(result, fallback)):
+            return self._form(step, host, _Error.IDENTITY)
 
-        return self._save(entry, {CONF_HOST: host, CONF_TOKEN: token})
+        await self.async_set_unique_id(identity)
+
+        data = {CONF_HOST: host, CONF_TOKEN: token}
+
+        if mac := monitor_mac(result) or fallback:
+            data[CONF_MAC] = mac
+
+        return self._save(entry, data)
+
+    def _known_id(self, mac: MonitorId) -> str:
+        return next((item.unique_id for item in self._async_current_entries()
+                     if item.unique_id and item.data.get(CONF_MAC) == mac), mac)
+
+    def _form(self, step: _Step, host: str | None, error: _Error | None = None) -> config_entries.ConfigFlowResult:
+        return self.async_show_form(
+            step_id=step, data_schema=_schema(step, host, self._discovered_mac is None),
+            errors={"base": error.value} if error else {},
+        )
 
     def _save(self, entry: config_entries.ConfigEntry | None, data: dict[str, str]) -> config_entries.ConfigFlowResult:
         title = f"Comelit Intercom ({data[CONF_HOST]})"
@@ -152,7 +184,7 @@ class OptionsFlowHandler(config_entries.OptionsFlowWithReload):
         )
 
 
-def _schema(step: _Step, host: str | None) -> vol.Schema:
+def _schema(step: _Step, host: str | None, ask_mac: bool) -> vol.Schema:
     fields = {}
 
     if step != "reauth_confirm":
@@ -164,10 +196,13 @@ def _schema(step: _Step, host: str | None) -> vol.Schema:
         TextSelectorConfig(type=TextSelectorType.PASSWORD)
     )
 
+    if step == "user" and ask_mac:
+        fields[vol.Optional(CONF_MAC)] = str
+
     return vol.Schema(fields)
 
 
-async def _validate(host: str | None, token: str) -> _Error | MonitorId:
+async def _validate(host: str | None, token: str) -> _Error | dict:
     if (
         not isinstance(token, str)
         or not _TOKEN.fullmatch(token)
@@ -185,7 +220,7 @@ async def _validate(host: str | None, token: str) -> _Error | MonitorId:
         return _Error.CONNECT
 
 
-async def _check_monitor(client: IconaBridgeClient, token: str) -> _Error | MonitorId:
+async def _check_monitor(client: IconaBridgeClient, token: str) -> _Error | dict:
     try:
         await client.connect()
 
@@ -195,7 +230,7 @@ async def _check_monitor(client: IconaBridgeClient, token: str) -> _Error | Moni
         if registration_config(await client.get_config()) is None:
             return _Error.ADDRESS
 
-        return monitor_id(await client.get_server_info()) or _Error.IDENTITY
+        return await client.get_server_info()
     finally:
         await client.disconnect()
 

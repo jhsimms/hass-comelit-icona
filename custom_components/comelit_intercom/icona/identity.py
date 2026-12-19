@@ -10,14 +10,19 @@ _OCTET = 2
 _PLACEHOLDERS = {"unknown", "none", "null", "n/a"}
 
 
-def monitor_id(info: dict) -> MonitorId | None:
+def monitor_id(info: dict, fallback: object = None) -> MonitorId | None:
     """Prefer the factory serial so a change of interface preserves entity IDs."""
     serial = info.get("serial-code")
 
     if isinstance(serial, str) and _usable(serial.strip()):
         return MonitorId(serial.strip())
 
-    return mac_id(info.get("mac-address") or info.get("mac"))
+    return monitor_mac(info) or mac_id(fallback)
+
+
+def monitor_mac(info: dict) -> MonitorId | None:
+    """Preserve the interface identity for later DHCP discoveries."""
+    return mac_id(info.get("mac-address")) or mac_id(info.get("mac"))
 
 
 def mac_id(raw: object) -> MonitorId | None:
