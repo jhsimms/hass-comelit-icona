@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from enum import StrEnum
 from typing import Any, Literal
 
 import voluptuous as vol
@@ -26,9 +27,18 @@ from .const import (
 )
 from .icona.client import IconaBridgeClient
 from .icona.exceptions import ComelitError
+from .icona.identity import MonitorId, mac_id, monitor_id
 
 type _Step = Literal["user", "reauth_confirm", "reconfigure"]
-type _Error = Literal["invalid_auth", "cannot_connect"]
+
+
+class _Error(StrEnum):
+    AUTH = "invalid_auth"
+    CONNECT = "cannot_connect"
+    IDENTITY = "missing_identity"
+
+
+
 _TOKEN = re.compile(r"[0-9a-fA-F]{32}")
 _NULL_TOKEN = "0" * 32
 _VALIDATION_SECONDS = 30
@@ -59,8 +69,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> config_entries.ConfigFlowResult:
         """Offer a discovered host without sending credentials."""
         self._discovered_host = discovery_info.ip
-        await self.async_set_unique_id(self._discovered_host)
-        self._abort_if_unique_id_configured()
+
+        if identity := mac_id(discovery_info.macaddress):
+            await self.async_set_unique_id(identity)
+            self._abort_if_unique_id_configured()
 
         return await self.async_step_user()
 
@@ -106,23 +118,25 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         token = fields.get(CONF_TOKEN, "")
 
-        if error := await _validate(host, token):
-            return self.async_show_form(step_id=step, data_schema=_schema(step, host), errors={"base": error})
+        result = await _validate(host, token)
 
-        return await self._save(entry, {CONF_HOST: host, CONF_TOKEN: token}, step)
+        if isinstance(result, _Error):
+            return self.async_show_form(step_id=step, data_schema=_schema(step, host), errors={"base": result.value})
 
-    async def _save(
-        self, entry: config_entries.ConfigEntry | None, data: dict[str, str], step: _Step,
-    ) -> config_entries.ConfigFlowResult:
+        await self.async_set_unique_id(result)
+
+        return self._save(entry, {CONF_HOST: host, CONF_TOKEN: token})
+
+    def _save(self, entry: config_entries.ConfigEntry | None, data: dict[str, str]) -> config_entries.ConfigFlowResult:
+        title = f"Comelit Intercom ({data[CONF_HOST]})"
+
         if entry is not None:
-            reason = "reauth_successful" if step == "reauth_confirm" else "reconfigure_successful"
-            return self.async_update_reload_and_abort(entry, data=data, reason=reason)
+            self._abort_if_unique_id_mismatch()
+            return self.async_update_reload_and_abort(entry, data=data, title=title)
 
-        host = data[CONF_HOST]
-        await self.async_set_unique_id(host)
         self._abort_if_unique_id_configured()
 
-        return self.async_create_entry(title=f"Comelit Intercom ({host})", data=data)
+        return self.async_create_entry(title=title, data=data)
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
@@ -154,37 +168,37 @@ def _schema(step: _Step, host: str | None) -> vol.Schema:
     return vol.Schema(fields)
 
 
-async def _validate(host: str | None, token: str) -> _Error | None:
+async def _validate(host: str | None, token: str) -> _Error | MonitorId:
     if (
         not isinstance(token, str)
         or not _TOKEN.fullmatch(token)
         or token == _NULL_TOKEN
     ):
-        return "invalid_auth"
+        return _Error.AUTH
 
     if not host:
-        return "cannot_connect"
+        return _Error.CONNECT
 
     try:
         async with asyncio.timeout(_VALIDATION_SECONDS):
             return await _check_monitor(IconaBridgeClient(host), token)
     except (ComelitError, OSError, EOFError, ValueError, RuntimeError):
-        return "cannot_connect"
+        return _Error.CONNECT
 
 
-async def _check_monitor(client: IconaBridgeClient, token: str) -> _Error | None:
+async def _check_monitor(client: IconaBridgeClient, token: str) -> _Error | MonitorId:
     try:
         await client.connect()
 
         if await client.authenticate(token) != _GRANTED:
-            return "invalid_auth"
+            return _Error.AUTH
 
         config = await client.get_config()
 
         if not config or not isinstance(config.get("vip"), dict):
-            return "cannot_connect"
+            return _Error.CONNECT
 
-        return None
+        return monitor_id(await client.get_server_info()) or _Error.IDENTITY
     finally:
         await client.disconnect()
 

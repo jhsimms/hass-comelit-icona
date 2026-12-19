@@ -28,12 +28,14 @@
     "error": {
       "cannot_connect": "Failed to connect to the device",
       "invalid_auth": "Invalid authentication token",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "missing_identity": "The monitor did not report a usable serial number or MAC address."
     },
     "abort": {
       "already_configured": "Device is already configured",
       "reauth_successful": "Re-authentication was successful",
-      "reconfigure_successful": "Reconfiguration was successful"
+      "reconfigure_successful": "Reconfiguration was successful",
+      "unique_id_mismatch": "The host belongs to a different monitor. Check its address."
     }
   },
   "options": {

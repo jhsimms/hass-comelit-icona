@@ -26,7 +26,8 @@ from .const import (
 )
 from .icona.channels import Channel, ChannelType
 from .icona.client import IconaBridgeClient
-from .icona.exceptions import ComelitError
+from .icona.exceptions import ComelitError, ProtocolError
+from .icona.identity import monitor_id
 from .icona.tap_door import STAMP_STRIDE
 from .icona.vip_listener import CallHistory, VipEventListener
 from .opener import (
@@ -187,6 +188,13 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if await client.authenticate(self.token) != _GRANTED:
             raise ConfigEntryAuthFailed("Monitor authentication failed")
 
+        info = await client.get_server_info()
+
+        if monitor_id(info) != self.entry.unique_id:
+            raise ProtocolError("Monitor identity mismatch")
+
+        self.server_info = info
+
     async def _open_ctpp_channels(self, client: IconaBridgeClient) -> None:
         apt = self.vip_config["apt-address"]
         sub = self.vip_config["apt-subaddress"]
@@ -271,15 +279,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reconnecting = False
         self._keepalive_task: asyncio.Task[None] | None = None
         self._shutdown = False
-
-    async def _load_server_info(self) -> None:
-        if self.server_info:
-            return
-
-        try:
-            self.server_info = await self.client.get_server_info() or {}
-        except Exception:
-            _LOGGER.debug("Server information unavailable")
 
     async def _load_config(self) -> dict[str, Any]:
         config = await self.client.get_config()
@@ -441,7 +440,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.client.connect()
             await self._authenticate(self.client)
 
-            await self._load_server_info()
 
             return await self._load_config()
         finally:

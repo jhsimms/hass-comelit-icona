@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 
 HOST = "monitor.invalid"
+MOVED = "moved.invalid"
+SERIAL = "EX-TEST-123"
 TOKEN = "ab" * 16
 PORT = 64100
 _HEADER = struct.Struct("<2sHHxx")
@@ -37,6 +39,7 @@ class Monitor:
         self.frames: list[bytes] = []
         self.connections = 0
         self.vip = _vip()
+        self.info = {"model": "MSVF", "version": "2.1.0", "serial-code": SERIAL}
 
     @property
     def control(self) -> list[bytes]:
@@ -45,7 +48,7 @@ class Monitor:
 
     async def connect(self, host: str, port: int) -> tuple[asyncio.StreamReader, Mock]:
         """Replace asyncio.open_connection without allocating a socket."""
-        assert (host, port) == (HOST, PORT)
+        assert host in (HOST, MOVED) and port == PORT
         self.connections += 1
 
         reader = self.reader = asyncio.StreamReader()
@@ -97,7 +100,7 @@ class Monitor:
                     "response-code": _OK if request["user-token"] == TOKEN else _DENIED
                 }
             case "server-info":
-                return {"model": "MSVF", "version": "2.1.0"}
+                return self.info
             case "get-configuration":
                 return {"vip": self.vip}
             case _:

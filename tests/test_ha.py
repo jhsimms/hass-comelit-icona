@@ -3,7 +3,7 @@
 import asyncio
 
 import pytest
-from conftest import HOST, TOKEN
+from conftest import HOST, MOVED, SERIAL, TOKEN
 from homeassistant import config_entries, loader
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -25,7 +25,7 @@ from custom_components.comelit_intercom.const import DOMAIN
 
 _DATA = {"host": HOST, "token": TOKEN}
 _LAST = -1
-_GATE_ID = f"{HOST}_door_SB100001_1"
+_GATE_ID = f"{SERIAL}_door_SB100001_1"
 
 
 @pytest.fixture
@@ -51,6 +51,58 @@ async def hass(tmp_path, monitor, monkeypatch):
         core.import_executor.shutdown()
 
 
+async def test_identity_move(hass) -> None:
+    """A new DHCP lease must preserve the automation target."""
+    entry = await _create(hass)
+    registry = entity_registry.async_get(hass)
+    gate = registry.async_get_entity_id("button", DOMAIN, _GATE_ID)
+
+    result = await _move(hass, entry)
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.unique_id == SERIAL
+    assert entry.data["host"] == MOVED
+    assert entry.runtime_data.host == MOVED
+    assert gate and registry.async_get_entity_id("button", DOMAIN, _GATE_ID) == gate
+
+
+async def test_identity_mismatch(hass, monitor) -> None:
+    """An address reassignment must never redirect a gate automation."""
+    entry = await _create(hass)
+    monitor.info["serial-code"] = "replacement"
+
+    result = await _move(hass, entry)
+    assert result["reason"] == "unique_id_mismatch"
+    assert entry.data == _DATA
+
+
+async def test_identity_mac(hass, monitor) -> None:
+    """Some monitors can supply a MAC instead of a serial number."""
+    monitor.info = {"mac-address": "00:25:29:AB:CD:EF"}
+
+    entry = await _create(hass)
+    assert entry.unique_id == "00:25:29:ab:cd:ef"
+
+
+async def test_identity_missing(hass, monitor) -> None:
+    """A host or model alone could identify a replacement monitor."""
+    monitor.info = {"model": "MSVF"}
+
+    flow = hass.config_entries.flow
+    form = await flow.async_init(DOMAIN, context={"source": "user"})
+    result = await flow.async_configure(form["flow_id"], _DATA)
+    assert result.get("errors") == {"base": "missing_identity"}
+
+
+async def test_identity_duplicate(hass) -> None:
+    """A second address for the same hardware must not register more buttons."""
+    await _create(hass)
+
+    flow = hass.config_entries.flow
+    form = await flow.async_init(DOMAIN, context={"source": "user"})
+    result = await flow.async_configure(form["flow_id"], {**_DATA, "host": MOVED})
+    assert result.get("reason") == "already_configured"
+
+
 async def test_entry(hass) -> None:
     """The first state matters because polling can take several minutes."""
     entry = await _create(hass)
@@ -68,7 +120,7 @@ async def test_service(hass) -> None:
     entry = await _create(hass)
     registry = entity_registry.async_get(hass)
     gate = registry.async_get_entity_id("button", DOMAIN, _GATE_ID)
-    diagnostic = registry.async_get_entity_id("sensor", DOMAIN, f"{HOST}_gate_outcome")
+    diagnostic = registry.async_get_entity_id("sensor", DOMAIN, f"{SERIAL}_gate_outcome")
     entry.runtime_data.last_update_success = False
     entry.runtime_data.async_update_listeners()
 
@@ -147,6 +199,16 @@ async def test_replace_credentials(hass, source) -> None:
     assert result["reason"] == f"{source}_successful"
     assert entry.data == _DATA
     assert entry.state is config_entries.ConfigEntryState.LOADED
+
+
+async def _move(hass, entry):
+    flow = hass.config_entries.flow
+    context = {"source": "reconfigure", "entry_id": entry.entry_id}
+    form = await flow.async_init(DOMAIN, context=context)
+    result = await flow.async_configure(form["flow_id"], {**_DATA, "host": MOVED})
+    await hass.async_block_till_done()
+
+    return result
 
 
 async def _registries(hass):

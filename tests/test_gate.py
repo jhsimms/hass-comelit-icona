@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from conftest import HOST, TOKEN
+from conftest import HOST, SERIAL, TOKEN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
@@ -29,6 +29,7 @@ from custom_components.comelit_intercom import (
     sensor,
 )
 from custom_components.comelit_intercom.icona import client as transport
+from custom_components.comelit_intercom.icona.exceptions import ProtocolError
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _RING = bytes.fromhex("c018 04030201 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
@@ -467,6 +468,29 @@ async def test_video_active(bridge, monitor) -> None:
     assert bridge._listener.running
 
 
+async def test_identity_changed(monitor) -> None:
+    """A reused address between discovery and setup must not enable commands."""
+    monitor.info["serial-code"] = "replacement"
+
+    with pytest.raises(ConfigEntryNotReady):
+        async with _loaded():
+            pass
+
+    assert not monitor.control
+
+
+async def test_identity_shared(bridge, monitor) -> None:
+    """A different device may accept the token after a shared socket reconnect."""
+    monitor.info["serial-code"] = "replacement"
+
+    controls = monitor.control
+
+    with pytest.raises(ProtocolError):
+        await bridge._connect_shared()
+
+    assert monitor.control == controls
+
+
 async def test_auth_denied(monitor) -> None:
     """Failed authentication must stop setup before CTPP registration."""
     entry = _entry()
@@ -756,7 +780,7 @@ async def _loaded():
 
 
 def _entry():
-    return Mock(data={"host": HOST, "token": TOKEN}, options={}, unique_id=HOST, entry_id=HOST,
+    return Mock(data={"host": HOST, "token": TOKEN}, options={}, unique_id=SERIAL, entry_id=HOST,
                 state=ConfigEntryState.SETUP_IN_PROGRESS, pref_disable_polling=False)
 
 
