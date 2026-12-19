@@ -93,3 +93,37 @@ uv run ruff check
 ```
 
 The tests use an in-memory transport. They run without a device or credentials.
+
+### Probe the monitor without opening a gate
+
+Run this on a trusted local network during a hardware session. Stop the
+Home Assistant entry first if it uses the same paired app user. Two
+registrations for one identity can interfere with ring delivery.
+
+From the repository root in zsh, replace `H` with the monitor host.
+The prompt hides the token. The subshell discards it on exit.
+
+```zsh
+(
+  read -rs 'COMELIT_TOKEN?Application token: ' || exit 1
+  echo
+  export COMELIT_TOKEN
+  uv run python tools/probe.py --host H
+)
+```
+
+The probe reads the token from `COMELIT_TOKEN`. It prints server information
+and predicts the result for each door and actuator. A `submit` prediction
+means the mapping passes validation. The probe never sends a gate command.
+
+The default session lasts ten minutes. Use `--minutes 0` for one handshake
+or press Ctrl-C to close the channels. The probe registers and
+acknowledges renewals. It observes incoming calls without answering them.
+If registration fails, it reports the missing condition and keeps listening
+for late replies while the socket stays open.
+
+Look for `ring PP` (entrance) and `ring FF` (floor) while someone rings.
+Check the renewal results every two minutes and the per-channel totals
+at exit. The trace includes CSPB traffic before the client discards it.
+The probe masks credentials in server information. Review the report
+before sharing it because it includes device IDs and local addresses.

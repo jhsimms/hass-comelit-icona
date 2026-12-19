@@ -6,7 +6,7 @@ import asyncio
 import logging
 import socket
 import struct
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from .channels import Channel, ChannelType, ViperMessageId
@@ -51,7 +51,11 @@ _KEEPALIVE = (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3))
 class IconaBridgeClient:
     """Multiplex one monitor connection by the IDs echoed in channel replies."""
 
-    def __init__(self, host: str, port: int = ICONA_BRIDGE_PORT) -> None:
+    def __init__(
+        self, host: str, port: int = ICONA_BRIDGE_PORT, *,
+        on_frame: Callable[[str, bytes], None] | None = None,
+    ) -> None:
+        self._on_frame = on_frame
         self.host = host
         self.port = port
         self._reader: asyncio.StreamReader | None = None
@@ -268,6 +272,9 @@ class IconaBridgeClient:
                 async with asyncio.timeout(IDLE_TIMEOUT):
                     identifier, body = await self._read_packet()
 
+                if self._on_frame:
+                    self._on_frame(self._channel_name(identifier), body)
+
                 await self._dispatch(identifier, body)
         except (OSError, EOFError, ProtocolError, asyncio.QueueFull, ValueError):
             self._invalidate()
@@ -299,6 +306,14 @@ class IconaBridgeClient:
             await self._device_open(body)
         elif kind == MessageType.END and subtype == _PEER_CLOSE:
             await self._device_close(key)
+
+    def _channel_name(self, identifier: int) -> str:
+        if not identifier:
+            return "control"
+
+        channel = self._by_id(identifier)
+
+        return channel.name if channel else f"unknown-{identifier}"
 
     def _by_id(self, identifier: int) -> Channel | None:
         return next((ch for ch in self._channels.values() if ch.server_channel_id == identifier and ch.is_open), None)

@@ -143,17 +143,18 @@ class Registration:
 class VipEventListener:
     """Listens for VIP ring events on the shared client's CTPP channel."""
 
-    def __init__(self, client: IconaBridgeClient, channel: Channel, apt: str, sub: int,
-                 on_ring: Callable[[dict], None], history: CallHistory, on_loss: Callable[[], None]) -> None:
+    def __init__(self, client: IconaBridgeClient, channel: Channel, apt: str, sub: int | str,
+                 on_ring: Callable[[dict], None] | None, history: CallHistory, on_loss: Callable[[], None],
+                 *, on_reply: Callable[[str], None] | None = None) -> None:
         self._client = client
         self._channel = channel
-        self._apt = apt
-        self._sub = sub
+        self._apt, self._sub = apt, sub
         self._our_addr = f"{apt}{sub}"
 
         self._on_ring = on_ring
         self._history = history
         self._on_loss = on_loss
+        self._on_reply = on_reply
         self._stamp = 0
         self._pending: Registration | None = None
 
@@ -178,7 +179,7 @@ class VipEventListener:
             async with asyncio.timeout(timeout):
                 await self._handshake(stamp)
         except Exception:
-            _LOGGER.warning("CTPP registration failed, %s", self._pending.failure())
+            self._report_failure(self._pending.failure())
 
             raise
         finally:
@@ -191,6 +192,12 @@ class VipEventListener:
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    def _report_failure(self, reason: str) -> None:
+        if self._on_reply:
+            self._on_reply(reason)
+        else:
+            _LOGGER.warning("CTPP registration failed, %s", reason)
 
     async def _handshake(self, stamp: int) -> None:
         await self._client.send_binary(self._channel, encode_ctpp_init(self._apt, self._sub, stamp))
@@ -219,18 +226,29 @@ class VipEventListener:
         if _ignore_frame(data, msg):
             return
 
-        kind = msg["prefix"], msg["action"]
+        self._observe(msg)
 
-        if self._pending:
-            self._pending.observe(msg)
+        kind = msg["prefix"], msg["action"]
 
         if kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
             await self._renewal(msg["addresses"])
+        elif self._on_ring is None:
+            # The diagnostic probe observes calls without replying to the entrance.
+            return
         elif msg["prefix"] == PREFIX_CALL_INIT or kind == (PREFIX_VIP_EVENT, ACTION_IN_ALERTING):
             self._ring(msg)
             await self._send_renewal_ack(msg["addresses"])
         elif kind == (PREFIX_VIDEO_EVENT, ACTION_IDLE):
             self._missed_call()
+
+    def _observe(self, msg: dict) -> None:
+        if self._pending is None:
+            return
+
+        result = self._pending.observe(msg)
+
+        if self._on_reply:
+            self._on_reply(_describe_reply(msg, result))
 
     async def _renewal(self, addresses: list[str]) -> None:
         await self._send_renewal_ack(addresses)
@@ -290,6 +308,13 @@ class VipEventListener:
         }
         self._history.fired[key] = now
         self._on_ring({"caller": caller, "source": "local", "event_type": event_type})
+
+
+def _describe_reply(msg: dict, result: str) -> str:
+    return (
+        f"reply opcode=0x{msg['prefix']:04X} action=0x{msg['action']:04X} "
+        f"stamp=0x{msg['timestamp']:08X} {result}"
+    )
 
 
 def _extract_caller(addresses: list[str], our_apt: str) -> str:

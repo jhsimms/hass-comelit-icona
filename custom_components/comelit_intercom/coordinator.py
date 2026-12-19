@@ -8,7 +8,6 @@ import time
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from itertools import count
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -27,11 +26,11 @@ from .const import (
     UPDATE_INTERVAL,
 )
 from .icona.address_book import Opener, registration_config
-from .icona.channels import Channel, ChannelType
+from .icona.channels import Channel
 from .icona.client import IconaBridgeClient
+from .icona.ctpp import RENEWAL_INTERVAL, open_control, stamps
 from .icona.exceptions import ComelitError, ProtocolError
 from .icona.identity import monitor_id
-from .icona.tap_door import STAMP_STRIDE
 from .icona.vip_listener import REGISTRATION_TIMEOUT, CallHistory, VipEventListener
 from .opener import (
     Command,
@@ -49,10 +48,8 @@ _COMMAND_SECONDS = 2.0
 _POLL_SECONDS = 20.0
 _TAP_SETTLE_SECONDS = 0.20
 _CTPP = "CTPP"
-_STAMP_MASK = 0xFFFFFFFF
 
-# The monitor can expire registration while leaving the socket open.
-_KEEPALIVE_INTERVAL = 120
+_KEEPALIVE_INTERVAL = RENEWAL_INTERVAL
 _KEEPALIVE_TIMEOUT = REGISTRATION_TIMEOUT
 
 _GRANTED = 200
@@ -195,10 +192,9 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _open_ctpp_channels(self, client: IconaBridgeClient) -> None:
         apt = self.vip_config["apt-address"]
         sub = self.vip_config["apt-subaddress"]
-        ctpp = await client.open_channel(_CTPP, ChannelType.CTPP, extra_data=f"{apt}{sub}")
-        await client.open_channel("CSPB", ChannelType.CSPB)
+        ctpp = await open_control(client, apt, sub)
 
-        self._stamps = count(int(time.time()), STAMP_STRIDE)
+        self._stamps = stamps(int(time.time()))
         self._listener = VipEventListener(client, ctpp, apt, sub, self._ring, self._history, self._reader_lost)
 
         await self._listener.register(self._next_seed(), _KEEPALIVE_TIMEOUT)
@@ -206,7 +202,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._gate_channel = ctpp
 
     def _next_seed(self) -> int:
-        return next(self._stamps) & _STAMP_MASK
+        return next(self._stamps)
 
     def _ring(self, payload: dict) -> None:
         if self.events_manager and not self._shutdown:
