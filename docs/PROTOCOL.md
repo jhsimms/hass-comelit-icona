@@ -322,3 +322,18 @@ parameterisable:
 Recommendation: keep one client and **parameterise the few differing constants**
 (e.g. the ACK increment) rather than maintaining separate protocol
 implementations. Capability-gate optional features from `server-info.capabilities`.
+
+## Gate command evidence
+
+A complete TAP sequence establishes local submission. To establish a device
+acknowledgment, capture both accepted and refused presses on the EX-7000HW.
+Compare the door FSM event `0x1860/0x0003` in §7 and the tag-bit ACKs in
+§10.5 with the request stamps. Neither qualifies as proof of
+delivery or physical movement.
+
+For future video work, commit `32b682a` contains
+`encode_door_open_during_video` in `icona/protocol.py` with
+`ACTION_DOOR_OPEN` set to `0x000D` and
+`VideoCallSession.async_open_door_on_ctpp` in `icona/video_call.py`.
+Both paths are relative to `custom_components/comelit_intercom`. Gate
+commands stay disabled during video until a capture validates that path.

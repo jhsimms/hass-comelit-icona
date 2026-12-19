@@ -18,7 +18,6 @@ from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
 from .comelit_client import IconaBridgeClient
 from .const import (
-    CONF_AUTO_ANSWER,
     CONF_ENABLE_AUDIO,
     CONF_ENABLE_NOTIFICATIONS,
     CONF_HOST,
@@ -37,7 +36,6 @@ _GRANTED = 200
 _OPTIONS = {
     CONF_ENABLE_NOTIFICATIONS: True,
     CONF_ENABLE_AUDIO: True,
-    CONF_AUTO_ANSWER: False,
     CONF_VERBOSE_LOGGING: False,
 }
 

@@ -61,10 +61,6 @@ class ComelitStreamManager:
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
         self._last_use = 0.0
-        # Loop time of the last live-view (stream_source) request — distinct
-        # from _last_use (which snapshots also bump). Used to avoid dropping a
-        # snapshot-only preview call out from under a concurrent live viewer.
-        self._last_stream_request = 0.0
 
     @property
     def session_active(self) -> bool:
@@ -83,8 +79,9 @@ class ComelitStreamManager:
                 _LOGGER.error("Failed to start live video call: %s", err)
                 await self._stop_session("start failure")
                 return None
+
             self._touch()
-            self._last_stream_request = self.hass.loop.time()
+
             url = self._server.rtsp_url if self._server else None
             _LOGGER.debug("stream_source(%s) -> %s", entrance, url)
             return url
@@ -191,144 +188,6 @@ class ComelitStreamManager:
         self._server.mark_ready()
         self._entrance = entrance
         _LOGGER.info("Live video call started to entrance %s", entrance)
-
-    # --- inbound (device-initiated ring answer) --------------------------
-
-    async def async_start_inbound(
-        self, entrance: str, ring_ts: int, renewal_ack_ts: int = 0,
-        preview_only: bool = False,
-    ) -> bool:
-        """Answer a device-initiated ring and start two-way media.
-
-        Mirrors the outbound _start_session flow (pause listener, reuse shared
-        client + held CTPP, hold the RTSP server) but drives the PCAP-verified
-        20-step inbound answer sequence instead of the outbound one. Returns
-        True on success.
-
-        preview_only: grab the stream WITHOUT sending call_accepted, so the
-        entrance never shows the ring as answered (true-preview experiment).
-        """
-        async with self._lock:
-            client = self._get_shared_client()
-            if client is None or not client.connected:
-                _LOGGER.warning("Inbound: shared ICONA connection not available")
-                return False
-
-            # If a session is already up, don't stomp it.
-            if self._session is not None and self._session.active:
-                _LOGGER.debug("Inbound: a video session is already active — skipping")
-                return False
-
-            if self._server is None:
-                self._server = LocalRtspServer()
-                await self._server.start()
-
-            # Pause the doorbell listener so the answer sequence owns CTPP.
-            events = self._coordinator.events_manager
-            if events is not None:
-                with contextlib.suppress(Exception):
-                    await events.async_pause_local()
-
-            async with self._coordinator.ctpp_lock:
-                vip = self._vip() or {}
-                config = DeviceConfig(
-                    apt_address=vip.get("apt-address", ""),
-                    apt_subaddress=vip.get("apt-subaddress", 0),
-                    caller_address=entrance,
-                )
-                self._server.reset()
-                on_ring = events.handle_ring if events is not None else None
-                session = VideoCallSession(
-                    client,
-                    config,
-                    auto_timeout=True,
-                    rtsp_server=self._server,
-                    on_ring=on_ring,
-                    device_model=self._coordinator.server_info.get("model", ""),
-                )
-                try:
-                    await session.start_inbound(
-                        entrance, ring_ts, renewal_ack_ts=renewal_ack_ts,
-                        preview_only=preview_only,
-                    )
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("Inbound call answer failed: %s", err)
-                    with contextlib.suppress(Exception):
-                        await session.stop()
-                    # Hand CTPP back to the doorbell listener.
-                    if events is not None:
-                        with contextlib.suppress(Exception):
-                            await events.async_resume_local()
-                    return False
-                self._session = session
-
-            self._server.mark_ready()
-            self._entrance = entrance
-            self._touch()
-            self._arm_idle_monitor()
-            _LOGGER.info(
-                "Inbound video %s (entrance %s)",
-                "preview started (no accept)" if preview_only else "call answered",
-                entrance,
-            )
-            return True
-
-    async def async_answer_inbound(self) -> bool:
-        """Start two-way audio (TX) for the active inbound call."""
-        session = self._session
-        if session is None or not session.active:
-            _LOGGER.debug("answer_inbound: no active inbound session")
-            return False
-        session.answer_inbound()
-        return True
-
-    async def async_grab_snapshot(self) -> bytes | None:
-        """Grab one JPEG from the currently-active session's receiver.
-
-        Used by the on-ring snapshot: after `async_start_inbound` has the
-        preview video flowing, pull a frame without opening a second call.
-        """
-        rx = self._session.rtp_receiver if self._session else None
-        if rx is None:
-            return None
-        try:
-            jpeg = await rx.get_jpeg_frame(timeout=_SNAPSHOT_TIMEOUT)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("On-ring snapshot decode failed: %s", err)
-            return None
-        if jpeg:
-            self._touch()
-            _LOGGER.debug("On-ring snapshot: %d byte JPEG", len(jpeg))
-        return jpeg
-
-    async def async_release_after_snapshot(
-        self, ring_at: float, grace: float = 6.0
-    ) -> None:
-        """Drop a snapshot-only preview call — unless someone is watching.
-
-        A live view shares this single session, so we must not cut it off.
-        Waits a short grace for a concurrent live view to attach; if a viewer
-        is present, or any ``stream_source`` was requested after the ring, the
-        call is left for the idle monitor to reap. The final decision is made
-        under the lock (which ``stream_source`` also holds) so it can't race a
-        viewer that attaches at the last moment.
-        """
-        loop = self.hass.loop
-        deadline = loop.time() + grace
-        while loop.time() < deadline:
-            server = self._server
-            if (server is not None and server.client_count > 0) or (
-                self._last_stream_request > ring_at
-            ):
-                return
-            await asyncio.sleep(0.5)
-        async with self._lock:
-            server = self._server
-            if server is None or server.client_count > 0:
-                return
-            if self._last_stream_request > ring_at:
-                return
-            await self._stop_session("on-ring snapshot done")
 
     async def _stop_session(self, reason: str = "", resume_listener: bool = True) -> None:
         if self._session is not None:

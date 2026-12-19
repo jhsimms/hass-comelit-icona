@@ -28,14 +28,14 @@ def signal_doorbell(entry_id: str) -> str:
     return f"{DOMAIN}_doorbell_{entry_id}"
 
 
-def signal_snapshot(entry_id: str) -> str:
-    """Use this key to route inbound stills to the matching camera."""
-    return f"{DOMAIN}_snapshot_{entry_id}"
-
-
 def signal_source(entry_id: str) -> str:
     """Dispatcher signal fired when the active events source changes."""
     return f"{DOMAIN}_events_source_{entry_id}"
+
+
+def ring_attributes(payload: dict[str, Any]) -> dict[str, Any]:
+    """Limit entity history to local caller details."""
+    return {key: payload[key] for key in ("source", "doorbell", "caller") if payload.get(key) is not None}
 
 
 def address_matches(caller: str | None, addr: str | None) -> bool:
@@ -179,5 +179,4 @@ class ComelitEventsManager:
             vip.get("apt-subaddress", 0),
             self._handle_ring,
             init_ts=self.coordinator.ctpp_init_ts,
-            on_inbound_ring=self.coordinator._on_inbound_ring,
         )

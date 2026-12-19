@@ -22,7 +22,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .events import address_matches, signal_doorbell
+from .events import address_matches, ring_attributes, signal_doorbell
 
 EVENT_TYPES = ["ring", "missed_call"]
 
@@ -77,6 +77,8 @@ class ComelitDoorbellEvent(ComelitEntity, EventEntity):
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to ring dispatches (and fire the ring that created us)."""
+        await super().async_added_to_hass()
+
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
@@ -97,15 +99,11 @@ class ComelitDoorbellEvent(ComelitEntity, EventEntity):
 
         if self._matcher(caller):
             event_type = payload.get("event_type", "ring")
+
             if event_type not in EVENT_TYPES:
                 event_type = "ring"
-            attrs = {
-                k: v
-                for k, v in payload.items()
-                if k in ("call_id", "notification", "source", "doorbell", "caller")
-                and v is not None
-            }
-            self._trigger_event(event_type, attrs)
+
+            self._trigger_event(event_type, ring_attributes(payload))
             self.async_write_ha_state()
 
 

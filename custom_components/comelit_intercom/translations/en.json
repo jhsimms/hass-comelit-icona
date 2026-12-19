@@ -43,13 +43,11 @@
         "data": {
           "enable_notifications": "Local doorbell events",
           "enable_audio": "Entrance audio (two-way call audio)",
-          "auto_answer": "Auto-answer doorbell (experimental two-way)",
           "verbose_logging": "Verbose debug logging"
         },
         "data_description": {
           "enable_notifications": "Listen for calls on the local monitor connection.",
           "enable_audio": "Carry the entrance's G.711 audio in the camera stream (audible via the unmute control in the WebRTC view). Turn off if the audio track disturbs the HLS/video playback. Takes effect on the next stream reconnect.",
-          "auto_answer": "Experimental: when the doorbell rings, automatically answer the incoming call (inbound two-way audio). May be unstable and, on shared/multi-unit entries, can affect other units. Leave off unless testing. Takes effect on reload.",
           "verbose_logging": "Log detailed protocol/video/audio internals (for bug reports). Also enable debug logging on the integration to capture everything."
         }
       }
@@ -59,9 +57,6 @@
     "button": {
       "open": {
         "name": "Open {name}"
-      },
-      "answer": {
-        "name": "Answer doorbell"
       }
     },
     "sensor": {

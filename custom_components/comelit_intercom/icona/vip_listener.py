@@ -60,6 +60,10 @@ ACTION_CALL_INIT = 0x0028  # action carried in 0x18C0 call-init frames
 ACTION_REGISTRATION_RENEWAL = 0x0010  # device keepalive — must ACK 0x1800+0x1820
 
 MIN_MSG_SIZE = 8
+_STAMP_MASK = 0xFFFFFFFF
+_DEDUP_WINDOW = 8.0
+_MISSED_WINDOW = 45.0
+_RING_TYPES = ((PREFIX_CALL_INIT, ACTION_CALL_INIT), (PREFIX_VIP_EVENT, ACTION_IN_ALERTING))
 
 # Generic VIP address matcher — works for both numeric 6742W addresses
 # (00000100) and SB-prefixed 6741W addresses (SB100001).
@@ -117,42 +121,19 @@ def _extract_caller(addresses: list[str], our_apt: str) -> str:
 class VipEventListener:
     """Listens for VIP ring events on the shared client's CTPP channel."""
 
-    def __init__(
-        self,
-        client: IconaBridgeClient,
-        apt_address: str,
-        apt_subaddress: int,
-        on_ring: Callable[[dict], None],
-        init_ts: int,
-        on_inbound_ring: Callable[[str, int], bool] | None = None,
-    ) -> None:
+    def __init__(self, client: IconaBridgeClient, apt_address: str, apt_subaddress: int,
+                 on_ring: Callable[[dict], None], init_ts: int) -> None:
         self._client = client
         self._apt = apt_address
-        self._sub = apt_subaddress
         self._our_addr = f"{apt_address}{apt_subaddress}"
         self._on_ring = on_ring
-        # Optional inbound-answer hook: invoked with (entrance_addr, ring_ts)
-        # on a 0x18C0 call-init so the coordinator can answer the call and get a
-        # snapshot / two-way audio. It returns True when it will run the answer
-        # sequence (which sends its own fresh_ts ACK — so the CALL_INIT ACK is
-        # suppressed here to avoid racing it); False (e.g. a camera-less floor
-        # call) means we ACK the ring here as usual.
-        self._on_inbound_ring = on_inbound_ring
-        # All outgoing ACKs on this channel use init_ts + _VIP_ACK_TS_INCR
-        # (PCAP/live-verified: never derive the ACK ts from the device's ts).
-        self._init_ts = init_ts
-        self._ack_ts = (init_ts + _VIP_ACK_TS_INCR) & 0xFFFFFFFF
+        self._ack_ts = (init_ts + _VIP_ACK_TS_INCR) & _STAMP_MASK
+
         self._channel = None
         self._task: asyncio.Task | None = None
         self._running = False
         self._last_fired: dict[str, float] = {}
-        self._dedup_window = 8.0
-        # A real "missed call" only follows an actual ring. 0x1840/0x0000 also
-        # arrives as a video-call teardown tail and at CTPP init after a reboot;
-        # those are NOT missed calls. Only emit missed_call if a ring preceded
-        # it within this window.
         self._last_ring_mono = 0.0
-        self._missed_window = 45.0
         self.restart_count = 0
 
     @property
@@ -227,67 +208,26 @@ class VipEventListener:
 
     async def _process_message(self, data: bytes) -> None:
         msg = parse_ctpp_message(data)
+
         if msg is None:
             return
-        prefix = msg["prefix"]
-        action = msg["action"]
-        addresses = msg["addresses"]
 
-        if is_verbose_logging():
-            _LOGGER.debug(
-                "VIP msg prefix=0x%04X action=0x%04X addrs=%s",
-                prefix, action, addresses,
-            )
+        kind = msg["prefix"], msg["action"]
 
-        # Device's periodic registration renewal → answer with ACK pair.
-        if prefix == PREFIX_VIP_EVENT and action == ACTION_REGISTRATION_RENEWAL:
-            await self._send_renewal_ack(addresses)
-            return
-
-        # Ring: 0x18C0 (call init) or 0x1860/0x0001 (IN_ALERTING).
-        if prefix == PREFIX_CALL_INIT or (
-            prefix == PREFIX_VIP_EVENT and action == ACTION_IN_ALERTING
-        ):
-            # For a 0x18C0 call-init with an inbound-answer hook, invoke it
-            # first: it returns True if it will run the answer sequence (which
-            # sends its own correctly-timed fresh_ts ACK, so we must NOT ACK
-            # here or the two race and get rejected). It returns False for a
-            # caller with no camera (floor/Etagen call) — then we ACK the ring
-            # normally so the device doesn't keep retransmitting.
-            handled_inbound = False
-            if prefix == PREFIX_CALL_INIT and self._on_inbound_ring is not None:
-                entrance_addr = _extract_caller(addresses, self._apt)
-                ring_ts = msg["timestamp"]
-                if is_verbose_logging():
-                    _LOGGER.debug(
-                        "CTPP call init: entrance=%s ring_ts=0x%08X — invoking inbound hook",
-                        entrance_addr,
-                        ring_ts,
-                    )
-                try:
-                    handled_inbound = bool(self._on_inbound_ring(entrance_addr, ring_ts))
-                except Exception:
-                    _LOGGER.exception("Error in inbound ring callback")
-            if not handled_inbound:
-                with contextlib.suppress(Exception):
-                    await self._send_renewal_ack(addresses)
+        if kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
+            await self._send_renewal_ack(msg["addresses"])
+        elif kind in _RING_TYPES:
+            await self._send_renewal_ack(msg["addresses"])
             self._last_ring_mono = time.monotonic()
-            # Still fire the normal ring event (notification/entity update).
-            self._fire(addresses, "ring", msg.get("call_tag"))
-            return
+            self._fire(msg["addresses"], "ring", msg.get("call_tag"))
+        elif kind == (PREFIX_VIDEO_EVENT, ACTION_IDLE):
+            self._missed_call(msg["addresses"])
 
-        # Missed call: 0x1840/0x0000 — but ONLY when it follows a real ring.
-        # The same frame is also emitted as a video-call teardown tail and at
-        # CTPP init after a reboot; those must not fire a missed call.
-        if prefix == PREFIX_VIDEO_EVENT and action == ACTION_IDLE:
-            if 0 < time.monotonic() - self._last_ring_mono <= self._missed_window:
-                self._last_ring_mono = 0.0
-                self._fire(addresses, "missed_call")
-            elif is_verbose_logging():
-                _LOGGER.debug(
-                    "Ignoring 0x1840/0x0000 (no preceding ring — video/CTPP tail)"
-                )
-            return
+    def _missed_call(self, addresses: list[str]) -> None:
+        # A video teardown or registration can also end with an idle frame.
+        if self._last_ring_mono and 0 < time.monotonic() - self._last_ring_mono <= _MISSED_WINDOW:
+            self._last_ring_mono = 0.0
+            self._fire(addresses, "missed_call")
 
     def _resolve_ack_addresses(self, addresses: list[str]) -> tuple[str, str]:
         """Derive caller/callee for a renewal ACK from the message's own addresses.
@@ -338,20 +278,16 @@ class VipEventListener:
         except Exception:
             _LOGGER.warning("VIP: failed to send renewal ACK", exc_info=True)
 
-    def _fire(
-        self, addresses: list[str], event_type: str, call_tag: bytes | None = None
-    ) -> None:
-        now = time.time()
-        caller = _extract_caller(addresses, self._apt)
-        # 6741W floor call: the ring carries the entrance panel's address, so
-        # the only origin signal is the tag ("FF" = floor door). Report our own
-        # apartment address as the caller so address_matches() routes it to the
-        # "Floor call" entity instead of the entrance doorbell (issue #45).
-        if call_tag == b"FF" and self._apt:
-            caller = self._apt
+    def _fire(self, addresses: list[str], event_type: str, call_tag: bytes | None = None) -> None:
+        # On a 6741W the floor and entrance can share an address (issue #45).
+        caller = self._apt if call_tag == b"FF" and self._apt else _extract_caller(addresses, self._apt)
         key = f"{event_type}:{caller}"
-        if now - self._last_fired.get(key, 0.0) < self._dedup_window:
+
+        now = time.monotonic()
+
+        if now - self._last_fired.get(key, -_DEDUP_WINDOW) < _DEDUP_WINDOW:
             return
+
         self._last_fired[key] = now
         _LOGGER.info("VIP %s from %s", event_type, caller)
         try:

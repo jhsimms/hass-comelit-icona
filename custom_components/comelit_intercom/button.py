@@ -22,9 +22,9 @@ async def async_setup_entry(
     entry: ComelitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Create a button per physical relay and one for inbound audio."""
+    """Create a button per physical relay."""
     coordinator = entry.runtime_data
-    async_add_entities([ComelitAnswerDoorbellButton(coordinator), *_buttons(coordinator)])
+    async_add_entities(_buttons(coordinator))
 
 
 class OpenButton(ComelitEntity, ButtonEntity):
@@ -52,20 +52,6 @@ class OpenButton(ComelitEntity, ButtonEntity):
             return
 
         raise _failure(outcome)
-
-
-class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
-    """Start audio for an existing inbound call."""
-
-    def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{coordinator.entry.unique_id}_answer_doorbell"
-
-    _attr_translation_key = "answer"
-
-    async def async_press(self) -> None:
-        """Request talk-back for the current caller."""
-        await self.coordinator.async_answer_inbound()
 
 
 def _buttons(coordinator: ComelitDataUpdateCoordinator) -> list[OpenButton]:

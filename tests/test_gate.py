@@ -20,12 +20,16 @@ from homeassistant.exceptions import (
 from custom_components import comelit_intercom as integration
 from custom_components.comelit_intercom import (
     button,
+    camera,
     comelit_client,
     coordinator,
+    entity,
+    event,
     sensor,
 )
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
+_RING = bytes.fromhex("c018 04030201 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
 _FIRST = "SB100001"
 _SECOND = "SB100002"
 _TAP_COUNT = 6
@@ -49,6 +53,64 @@ async def bridge(monitor):
     """Use real entry setup so command tests share the listener's registration."""
     async with _loaded() as instance:
         yield instance
+
+
+async def test_ring_then_press(bridge, monitor, monkeypatch) -> None:
+    """A ring notification needs immediate access to the shared registration."""
+    bridge.vip_config["user-parameters"]["entrance-address-book"] = [_door(_FIRST)]
+
+    async def _preview(*args, **kwargs):
+        bridge.stream._session = Mock(active=True, stop=AsyncMock())
+        return False
+
+    preview = AsyncMock(side_effect=_preview)
+    monkeypatch.setattr(bridge.stream, "async_start_inbound", preview, raising=False)
+    await bridge.events_manager._local._process_message(_RING)
+    await asyncio.sleep(0)
+    bridge.hass.bus.async_fire.assert_called_once()
+
+    await (await _entity(bridge, _FIRST)).async_press()
+    assert _targets(monitor) == [_FIRST]
+    preview.assert_not_awaited()
+
+
+async def test_tap_reply_is_not_ring(bridge, monitor, monkeypatch) -> None:
+    """The TAP request and the call init share a prefix."""
+    original = monitor._responses
+    monkeypatch.setattr(monitor, "_responses", lambda body: (body,) if body[_FLAGS] == _TARGET else original(body))
+
+    processed = _watch_reply(bridge.events_manager._local, monkeypatch)
+    await (await _entity(bridge, _FIRST)).async_press()
+    await asyncio.wait_for(processed.wait(), _WAIT_LIMIT)
+    bridge.hass.bus.async_fire.assert_not_called()
+
+
+@pytest.mark.parametrize("platform", [event, camera])
+async def test_subscription(bridge, monkeypatch, platform) -> None:
+    """Missing subscriptions leave entities stale after recovery."""
+    added = AsyncMock()
+    monkeypatch.setattr(entity.ComelitEntity, "async_added_to_hass", added)
+    monkeypatch.setattr(platform, "async_dispatcher_connect", Mock(), raising=False)
+
+    instance = _ring_event(bridge) if platform is event else camera.ComelitEntranceCamera(bridge, "Gate", _FIRST)
+    instance.hass = bridge.hass
+    await instance.async_added_to_hass()
+    added.assert_awaited_once()
+
+
+@pytest.mark.parametrize("platform", [event, sensor])
+async def test_ring_metadata(bridge, platform) -> None:
+    """Only local call details belong in entity history."""
+    local = {"caller": _FIRST, "doorbell": "Gate", "source": "local"}
+    instance = _ring_event(bridge) if platform is event else sensor.ComelitLastRingSensor(bridge)
+    instance.async_write_ha_state = Mock()
+    instance._trigger_event = Mock()
+    instance._handle_ring({**local, "call_id": "obsolete", "notification": "obsolete"})
+
+    if platform is event:
+        instance._trigger_event.assert_called_once_with("ring", local)
+    else:
+        assert instance.extra_state_attributes == local
 
 
 async def test_duplicate_names(monitor) -> None:
@@ -337,6 +399,25 @@ async def test_keepalive_expiry(bridge, monitor, monkeypatch) -> None:
         assert await _press(await _entity(bridge, _FIRST)) == "busy_keepalive"
 
     assert not _relay_frames(monitor, _FIRST)
+
+
+def _ring_event(bridge):
+    return event.ComelitDoorbellEvent(bridge, _FIRST, "Gate", lambda addr: addr == _FIRST)
+
+
+def _watch_reply(listener, monkeypatch):
+    original = listener._process_message
+    processed = asyncio.Event()
+
+    async def _process(body):
+        await original(body)
+
+        if body[_FLAGS] == _TARGET:
+            processed.set()
+
+    monkeypatch.setattr(listener, "_process_message", _process)
+
+    return processed
 
 
 @asynccontextmanager

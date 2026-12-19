@@ -20,7 +20,7 @@ from homeassistant.util import dt as dt_util
 
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .events import SOURCE_NONE, signal_doorbell, signal_source
+from .events import SOURCE_NONE, ring_attributes, signal_doorbell, signal_source
 from .opener import Status
 
 
@@ -118,11 +118,7 @@ class ComelitLastRingSensor(RestoreSensor):
     def _handle_ring(self, payload: dict[str, Any]) -> None:
         """Record the ring time and call metadata."""
         self._value = dt_util.utcnow()
-        self._attr_extra_state_attributes = {
-            k: v
-            for k, v in payload.items()
-            if k in ("call_id", "notification") and v is not None
-        }
+        self._attr_extra_state_attributes = ring_attributes(payload)
         self.async_write_ha_state()
 
 
