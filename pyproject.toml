@@ -53,6 +53,8 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "ruff",
+    "av==19.0.2",
+    "pyturbojpeg==1.8.3",
 ]
 
 [tool.pytest.ini_options]
