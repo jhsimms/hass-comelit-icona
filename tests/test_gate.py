@@ -240,6 +240,26 @@ async def test_registration_warning(bridge, monitor, monkeypatch, caplog, replie
     assert TOKEN not in caplog.text and TOKEN.encode().hex() not in caplog.text
 
 
+async def test_unexpected_start(bridge, monitor, monkeypatch, caplog) -> None:
+    """A startup exception must not leave the listener down until reload."""
+    await coordinator._cancel(bridge._keepalive_task)
+    await bridge._drop_shared()
+
+    original = bridge._connect_shared
+
+    async def _fail_once():
+        monkeypatch.setattr(bridge, "_connect_shared", original)
+
+        raise RuntimeError(TOKEN)
+
+    monkeypatch.setattr(bridge, "_connect_shared", _fail_once)
+    await bridge.async_start_shared()
+    await _until(lambda: bridge.registered)
+    assert "Shared connection failed (RuntimeError)" in caplog.text
+    assert TOKEN not in caplog.text
+    assert not _targets(monitor)
+
+
 async def test_reconnect_race(bridge, monitor, monkeypatch) -> None:
     """An unloaded entry must not install a late replacement connection."""
     started, release = asyncio.Event(), asyncio.Event()

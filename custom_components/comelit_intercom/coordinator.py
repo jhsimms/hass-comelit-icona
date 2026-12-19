@@ -155,8 +155,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Retry startup after a monitor outage without blocking HA setup."""
         try:
             await self._connect_shared()
-        except (ComelitError, OSError, ConfigEntryAuthFailed, ValueError):
-            await self._drop_shared()
+        except Exception as err:
+            _LOGGER.warning("Shared connection failed (%s)", type(err).__name__)
             self._on_shared_disconnect()
 
     async def _connect_shared(self) -> None:
@@ -317,9 +317,9 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 await self._connect_shared()
                 return
-            except Exception:
+            except Exception as err:
                 await self._drop_shared()
-                _LOGGER.warning("Reconnecting in %ds", backoff)
+                _LOGGER.warning("Reconnecting in %ds (%s)", backoff, type(err).__name__)
                 await asyncio.sleep(backoff)
 
                 backoff = min(backoff * _BACKOFF_FACTOR, _RECONNECT_BACKOFF_MAX)
