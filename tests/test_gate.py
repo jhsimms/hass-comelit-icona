@@ -204,7 +204,7 @@ async def test_reconnect_race(bridge, monitor, monkeypatch) -> None:
     bridge._on_shared_disconnect()
     await asyncio.wait_for(started.wait(), _WAIT_LIMIT)
 
-    await asyncio.wait_for(bridge.async_stop_shared(), _WAIT_LIMIT)
+    await asyncio.wait_for(bridge.async_shutdown(), _WAIT_LIMIT)
     release.set()
     await asyncio.sleep(0)
     assert bridge.shared_client is None

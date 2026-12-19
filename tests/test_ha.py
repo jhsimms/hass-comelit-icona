@@ -24,6 +24,7 @@ from custom_components.comelit_intercom import binary_sensor
 from custom_components.comelit_intercom.const import DOMAIN
 
 _DATA = {"host": HOST, "token": TOKEN}
+_WAIT_LIMIT = 0.3
 _LAST = -1
 _GATE_ID = f"{SERIAL}_door_SB100001_1"
 
@@ -113,6 +114,27 @@ async def test_unload(hass, monkeypatch) -> None:
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert all(task.done() for task in tasks)
     timer.return_value.assert_called_once()
+
+
+async def test_active_poll(hass, monitor, monkeypatch) -> None:
+    """The polling socket can outlive an otherwise clean shared disconnect."""
+    entry = await _create(hass)
+    coordinator = entry.runtime_data
+    started = asyncio.Event()
+    monkeypatch.setattr(monitor, "_responses", lambda body: started.set() or ())
+
+    refresh = asyncio.create_task(coordinator.async_refresh())
+
+    try:
+        await asyncio.wait_for(started.wait(), _WAIT_LIMIT)
+
+        reader = coordinator.client._receive_task
+        await asyncio.wait_for(hass.config_entries.async_unload(entry.entry_id), _WAIT_LIMIT)
+        assert reader.done()
+        assert not coordinator.client.connected
+    finally:
+        refresh.cancel()
+        await asyncio.gather(refresh, return_exceptions=True)
 
 
 async def test_identity_move(hass) -> None:
@@ -216,7 +238,7 @@ async def test_partial_message(hass, monitor) -> None:
 async def test_service_disconnected(hass) -> None:
     """A connection outage should reach the automation as a translated error."""
     entry = await _create(hass)
-    await entry.runtime_data.async_stop_shared()
+    await entry.runtime_data.async_shutdown()
 
     gate = entity_registry.async_get(hass).async_get_entity_id("button", DOMAIN, _GATE_ID)
 

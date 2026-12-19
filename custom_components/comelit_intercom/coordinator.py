@@ -127,10 +127,11 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass, self.async_start_shared(), "comelit-connect"
         )
 
-    async def async_stop_shared(self) -> None:
+    async def async_shutdown(self) -> None:
         """Join connection owners before releasing their channel and reader."""
+        await super().async_shutdown()
         self._shutdown = True
-        await _cancel(self._start_task, self._reconnect_task, self._keepalive_task)
+        await _cancel(self._start_task, self._reconnect_task, self._keepalive_task, self._poll_task)
         await self._drop_shared()
 
     async def async_open(self, target: Opener) -> Outcome:
@@ -281,6 +282,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._listener: VipEventListener | None = None
         self._history = CallHistory()
 
+        self._poll_task: asyncio.Task | None = None
         self._start_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
         self._reconnecting = False
@@ -436,17 +438,19 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         try:
             async with asyncio.timeout(_POLL_SECONDS):
-                return await self._poll()
+                self._poll_task = asyncio.create_task(self._poll())
+                return await self._poll_task
         except ConfigEntryAuthFailed:
             raise
         except Exception as err:
             raise UpdateFailed("Failed to query monitor") from err
+        finally:
+            self._poll_task = None
 
     async def _poll(self) -> dict[str, Any]:
         try:
             await self.client.connect()
             await self._authenticate(self.client)
-
 
             return await self._load_config()
         finally:

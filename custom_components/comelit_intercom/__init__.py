@@ -44,7 +44,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> bool:
     """Unload a config entry."""
     coordinator = entry.runtime_data
-    await coordinator.async_stop_shared()
+    await coordinator.async_shutdown()
     await coordinator.stream.async_shutdown()
 
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
