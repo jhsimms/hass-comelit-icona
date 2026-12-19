@@ -38,6 +38,9 @@ _MISSED = bytes.fromhex("4018 04030201 0000 ffffffff") + b"B100001\0SB0000011\0"
 _CYCLES = 64
 _REBOOT = bytes.fromhex("ef01 0300 02000000")
 _LE_ID = struct.Struct("<Hxx")
+_EXPECTED = 0x01020304
+_GOOD_ACK = bytes.fromhex("0018 04030201 0000")
+_UNEXPECTED = bytes.fromhex("0018 04030201 0002") + TOKEN.encode()
 _BAD_ACK = bytes.fromhex("0018 12345678 0000")
 _RENEW = bytes.fromhex("6018 04030201 0010")
 _FROZEN_TIME = 0xFFFFFFFE
@@ -188,6 +191,25 @@ async def test_unconfirmed_health(bridge, monitor, monkeypatch, replies) -> None
 
     await _until(lambda: bridge.shared_client is not old and health.is_on)
     assert not _targets(monitor)
+
+
+@pytest.mark.parametrize(("replies", "warning"), [
+    ((), "no ACK"),
+    ((_BAD_ACK, _RENEW), "stamp mismatch expected 0x01020304 or 0x02010384 received 0x78563412"),
+    ((_GOOD_ACK,), "no renewal"),
+    ((_UNEXPECTED,), "unexpected opcode 0x1800 action 0x0002"),
+])
+async def test_registration_warning(bridge, monitor, monkeypatch, caplog, replies, warning) -> None:
+    """A failed handshake needs enough evidence to distinguish firmware variants."""
+    monkeypatch.setattr(coordinator, "_KEEPALIVE_TIMEOUT", _DEADLINE)
+    monkeypatch.setattr(bridge, "_next_seed", lambda: _EXPECTED)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(monitor, "_responses", lambda body: replies if body.startswith(_REGISTRATION_OPS[0]) else ())
+        await asyncio.wait_for(_renew_locked(bridge), _WAIT_LIMIT)
+
+    assert any(warning in r.message and r.levelno == logging.WARNING for r in caplog.records)
+    assert TOKEN not in caplog.text and TOKEN.encode().hex() not in caplog.text
 
 
 async def test_reconnect_race(bridge, monitor, monkeypatch) -> None:

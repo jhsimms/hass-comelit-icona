@@ -30,6 +30,7 @@ ACTION_IN_ALERTING = 0x0001  # incoming call / doorbell ring
 ACTION_REGISTRATION_RENEWAL = 0x0010
 
 MIN_MSG_SIZE = 8
+REGISTRATION_TIMEOUT = 5.0
 
 _LOGGER = logging.getLogger(__name__)
 _VIP_ACK_TS_INCR = 0x01010000
@@ -89,6 +90,56 @@ def parse_ctpp_message(data: bytes) -> dict | None:
     }
 
 
+@dataclass
+class Registration:
+    """Track evidence for one handshake without retaining any payload."""
+
+    stamp: int
+    acknowledged: bool = False
+    detail: str = ""
+
+    def observe(self, msg: dict) -> str:
+        """Keep calls independent from pending registration replies."""
+        kind = msg["prefix"], msg["action"]
+
+        if kind == (PREFIX_ACK, ACTION_IDLE):
+            return self._ack(msg["timestamp"])
+
+        if kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
+            return "renewal accepted" if self.acknowledged else "renewal before ACK"
+
+        if msg["prefix"] == PREFIX_CALL_INIT or kind in (
+            (PREFIX_VIDEO_EVENT, ACTION_IDLE), (PREFIX_VIP_EVENT, ACTION_IN_ALERTING)
+        ):
+            return "call traffic"
+
+        reason = "unexpected opcode 0x{:04X} action 0x{:04X}".format(*kind)
+        self.detail = self.detail or reason
+
+        return reason
+
+    def failure(self) -> str:
+        """Explain which reply was still outstanding when the handshake ended."""
+        missing = "no renewal" if self.acknowledged else "no ACK"
+        return f"{missing}, {self.detail}" if self.detail else missing
+
+    def _ack(self, received: int) -> str:
+        directed = _directed_stamp(self.stamp)
+
+        if received in (self.stamp, directed):
+            self.acknowledged = True
+            self.detail = ""
+
+            return "ACK accepted (echo)" if received == self.stamp else "ACK accepted (direction bit)"
+
+        reason = f"stamp mismatch expected 0x{self.stamp:08X} or 0x{directed:08X} received 0x{received:08X}"
+
+        if not self.acknowledged:
+            self.detail = reason
+
+        return reason
+
+
 class VipEventListener:
     """Listens for VIP ring events on the shared client's CTPP channel."""
 
@@ -104,7 +155,7 @@ class VipEventListener:
         self._history = history
         self._on_loss = on_loss
         self._stamp = 0
-        self._ack_seen = False
+        self._pending: Registration | None = None
 
         self._ready = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -114,20 +165,24 @@ class VipEventListener:
         """Connectivity requires a live reader and an open channel."""
         return self._channel.is_open and self._task is not None and not self._task.done()
 
-    async def register(self, stamp: int) -> None:
+    async def register(self, stamp: int, timeout: float = REGISTRATION_TIMEOUT) -> None:
         """Keep reading calls while waiting for the matching ACK and renewal."""
         self._stamp = stamp
-        self._ack_seen = False
+        self._pending = Registration(stamp)
         self._ready.clear()
 
         if self._task is None:
             self._task = asyncio.create_task(self._listen_loop())
 
-        await self._client.send_binary(self._channel, encode_ctpp_init(self._apt, self._sub, stamp))
-        await self._ready.wait()
+        try:
+            async with asyncio.timeout(timeout):
+                await self._handshake(stamp)
+        except Exception:
+            _LOGGER.warning("CTPP registration failed, %s", self._pending.failure())
 
-        if not self.running or not self._ack_seen:
-            raise ProtocolError("CTPP registration lost")
+            raise
+        finally:
+            self._pending = None
 
     async def stop(self) -> None:
         """Join the reader before releasing its socket."""
@@ -136,6 +191,13 @@ class VipEventListener:
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def _handshake(self, stamp: int) -> None:
+        await self._client.send_binary(self._channel, encode_ctpp_init(self._apt, self._sub, stamp))
+        await self._ready.wait()
+
+        if not self.running or not self._pending.acknowledged:
+            raise ProtocolError("CTPP registration lost")
 
     async def _listen_loop(self) -> None:
         try:
@@ -146,7 +208,6 @@ class VipEventListener:
         except Exception:
             _LOGGER.warning("CTPP reader failed")
         finally:
-            self._ack_seen = False
             self._ready.set()
 
             if self._task is not None:
@@ -160,9 +221,10 @@ class VipEventListener:
 
         kind = msg["prefix"], msg["action"]
 
-        if kind == (PREFIX_ACK, ACTION_IDLE) and _matches_stamp(self._stamp, msg["timestamp"]):
-            self._ack_seen = True
-        elif kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
+        if self._pending:
+            self._pending.observe(msg)
+
+        if kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
             await self._renewal(msg["addresses"])
         elif msg["prefix"] == PREFIX_CALL_INIT or kind == (PREFIX_VIP_EVENT, ACTION_IN_ALERTING):
             self._ring(msg)
@@ -173,7 +235,7 @@ class VipEventListener:
     async def _renewal(self, addresses: list[str]) -> None:
         await self._send_renewal_ack(addresses)
 
-        if self._ack_seen:
+        if self._pending and self._pending.acknowledged:
             self._ready.set()
 
     def _ring(self, msg: dict) -> None:
@@ -268,10 +330,6 @@ def _ignore_frame(data: bytes, msg: dict | None) -> bool:
     return True
 
 
-def _matches_stamp(sent: int, reply: int) -> bool:
-    if sent == reply:
-        return True
-
+def _directed_stamp(sent: int) -> int:
     tag, sequence, ack = _STAMP_BYTES.unpack(sent.to_bytes(_STAMP_BYTES.size, "little"))
-
-    return _STAMP_BYTES.pack(tag ^ _TAG_DIRECTION, ack, sequence) == reply.to_bytes(_STAMP_BYTES.size, "little")
+    return int.from_bytes(_STAMP_BYTES.pack(tag ^ _TAG_DIRECTION, ack, sequence), "little")

@@ -30,7 +30,7 @@ from .icona.client import IconaBridgeClient
 from .icona.exceptions import ComelitError, ProtocolError
 from .icona.identity import monitor_id
 from .icona.tap_door import STAMP_STRIDE
-from .icona.vip_listener import CallHistory, VipEventListener
+from .icona.vip_listener import REGISTRATION_TIMEOUT, CallHistory, VipEventListener
 from .opener import (
     Command,
     NotSentReason,
@@ -53,7 +53,7 @@ _STAMP_MASK = 0xFFFFFFFF
 
 # The monitor can expire registration while leaving the socket open.
 _KEEPALIVE_INTERVAL = 120
-_KEEPALIVE_TIMEOUT = 5.0
+_KEEPALIVE_TIMEOUT = REGISTRATION_TIMEOUT
 
 _GRANTED = 200
 _BACKOFF_FACTOR = 2
@@ -201,8 +201,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._stamps = count(int(time.time()), STAMP_STRIDE)
         self._listener = VipEventListener(client, ctpp, apt, sub, self._ring, self._history, self._reader_lost)
 
-        async with asyncio.timeout(_KEEPALIVE_TIMEOUT):
-            await self._listener.register(self._next_seed())
+        await self._listener.register(self._next_seed(), _KEEPALIVE_TIMEOUT)
 
         self._gate_channel = ctpp
 
@@ -232,10 +231,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._renewing = True
 
         try:
-            async with asyncio.timeout(_KEEPALIVE_TIMEOUT):
-                await self._listener.register(self._next_seed())
+            await self._listener.register(self._next_seed(), _KEEPALIVE_TIMEOUT)
         except (OSError, ComelitError):
-            _LOGGER.warning("CTPP registration unconfirmed")
             self._on_shared_disconnect()
         finally:
             self._renewing = False
