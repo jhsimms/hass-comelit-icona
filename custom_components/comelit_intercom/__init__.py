@@ -6,17 +6,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-from .const import (
-    CONF_ENABLE_AUDIO,
-    CONF_ENABLE_NOTIFICATIONS,
-    CONF_VERBOSE_LOGGING,
-)
+from .const import CONF_ENABLE_NOTIFICATIONS
 from .coordinator import ComelitDataUpdateCoordinator
 from .events import ComelitEventsManager
-from .icona.const import (
-    set_audio_enabled,
-    set_verbose_logging,
-)
 
 type ComelitConfigEntry = ConfigEntry[ComelitDataUpdateCoordinator]
 
@@ -30,9 +22,6 @@ PLATFORMS: list[Platform] = [
 
 async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> bool:
     """Load the address book before creating buttons so each has a stable target."""
-    await _async_update_options(hass, entry)
-    entry.async_on_unload(entry.add_update_listener(_async_update_options))
-
     coordinator = ComelitDataUpdateCoordinator(hass, entry)
 
     # Fetch initial data (raises ConfigEntryNotReady on failure)
@@ -45,9 +34,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
         events_manager = ComelitEventsManager(hass, entry, coordinator)
         coordinator.events_manager = events_manager
 
-    coordinator.start()
-
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.start()
     entry.async_on_unload(entry.async_on_state_change(coordinator.async_update_listeners))
 
     return True
@@ -60,8 +48,3 @@ async def async_unload_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> 
     await coordinator.stream.async_shutdown()
 
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-
-
-async def _async_update_options(hass: HomeAssistant, entry: ComelitConfigEntry) -> None:
-    set_verbose_logging(entry.options.get(CONF_VERBOSE_LOGGING, False))
-    set_audio_enabled(entry.options.get(CONF_ENABLE_AUDIO, True))

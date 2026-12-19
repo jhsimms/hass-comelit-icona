@@ -18,7 +18,6 @@ from homeassistant.helpers.selector import (
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
 from .const import (
-    CONF_ENABLE_AUDIO,
     CONF_ENABLE_NOTIFICATIONS,
     CONF_HOST,
     CONF_TOKEN,
@@ -46,7 +45,6 @@ _GRANTED = 200
 
 _OPTIONS = {
     CONF_ENABLE_NOTIFICATIONS: True,
-    CONF_ENABLE_AUDIO: True,
     CONF_VERBOSE_LOGGING: False,
 }
 
@@ -61,7 +59,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
     ) -> OptionsFlowHandler:
-        """Provide options for local events and media."""
+        """Keep local notification and logging preferences per monitor."""
         return OptionsFlowHandler()
 
     async def async_step_dhcp(
@@ -139,7 +137,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_create_entry(title=title, data=data)
 
 
-class OptionsFlowHandler(config_entries.OptionsFlow):
+class OptionsFlowHandler(config_entries.OptionsFlowWithReload):
     """Keep runtime switches separate from the stored credentials."""
 
     async def async_step_init(

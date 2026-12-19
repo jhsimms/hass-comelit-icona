@@ -38,7 +38,7 @@ async def async_setup_entry(
 class ComelitConnectivitySensor(ComelitEntity, BinarySensorEntity):
     """Reports whether the ICONA bridge is reachable and authenticating."""
 
-    _attr_name = "Connectivity"
+    _attr_translation_key = "connectivity"
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -62,7 +62,7 @@ class ComelitRingingSensor(BinarySensorEntity):
     """On while the doorbell is ringing (auto-clears after a timeout)."""
 
     _attr_has_entity_name = True
-    _attr_name = "Ringing"
+    _attr_translation_key = "ringing"
     _attr_device_class = BinarySensorDeviceClass.SOUND
     _attr_icon = "mdi:doorbell-video"
 
@@ -76,6 +76,9 @@ class ComelitRingingSensor(BinarySensorEntity):
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to ring dispatches."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self._cancel_timer)
+
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
@@ -91,11 +94,16 @@ class ComelitRingingSensor(BinarySensorEntity):
 
         self._attr_is_on = True
         self.async_write_ha_state()
-        if self._cancel_off is not None:
-            self._cancel_off()
+        self._cancel_timer()
         self._cancel_off = async_call_later(
             self.hass, RING_ACTIVE_SECONDS, self._clear
         )
+
+    @callback
+    def _cancel_timer(self) -> None:
+        if self._cancel_off is not None:
+            self._cancel_off()
+            self._cancel_off = None
 
     @callback
     def _clear(self, _now) -> None:

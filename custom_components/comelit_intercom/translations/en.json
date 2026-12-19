@@ -44,13 +44,11 @@
         "title": "Comelit Intercom options",
         "data": {
           "enable_notifications": "Local doorbell events",
-          "enable_audio": "Entrance audio (two-way call audio)",
           "verbose_logging": "Verbose debug logging"
         },
         "data_description": {
           "enable_notifications": "Listen for calls on the local monitor connection.",
-          "enable_audio": "Carry the entrance's G.711 audio in the camera stream (audible via the unmute control in the WebRTC view). Turn off if the audio track disturbs the HLS/video playback. Takes effect on the next stream reconnect.",
-          "verbose_logging": "Log detailed protocol/video/audio internals (for bug reports). Also enable debug logging on the integration to capture everything."
+          "verbose_logging": "Log changes in local registration status at debug level."
         }
       }
     }
@@ -70,6 +68,67 @@
           "acknowledged": "Acknowledged",
           "partial": "Partially sent",
           "rejected": "Rejected"
+        },
+        "state_attributes": {
+          "reason": {
+            "name": "Reason"
+          },
+          "timestamp": {
+            "name": "Time"
+          },
+          "frames_written": {
+            "name": "Relay frames written"
+          },
+          "frames_total": {
+            "name": "Total relay frames"
+          }
+        }
+      },
+      "last_ring": {
+        "name": "Last ring"
+      },
+      "ring_count": {
+        "name": "Ring count"
+      },
+      "events_source": {
+        "name": "Events source",
+        "state": {
+          "local": "Local",
+          "none": "None"
+        }
+      }
+    },
+    "binary_sensor": {
+      "connectivity": {
+        "name": "Connectivity"
+      },
+      "ringing": {
+        "name": "Ringing"
+      }
+    },
+    "event": {
+      "floor": {
+        "name": "Floor call",
+        "state_attributes": {
+          "event_type": {
+            "name": "Call type",
+            "state": {
+              "ring": "Ring",
+              "missed_call": "Missed call"
+            }
+          }
+        }
+      },
+      "doorbell": {
+        "name": "{name}",
+        "state_attributes": {
+          "event_type": {
+            "name": "Call type",
+            "state": {
+              "ring": "Ring",
+              "missed_call": "Missed call"
+            }
+          }
         }
       }
     }

@@ -18,22 +18,10 @@ def initial_request_id(seconds: float) -> int:
 
 
 def is_verbose_logging() -> bool:
-    """Return True when verbose logging is enabled via the integration options."""
+    """Keep dormant media logging independent of monitor options."""
     return _verbose_logging
-
-
-def set_verbose_logging(enabled: bool) -> None:
-    """Set the verbose logging flag (called on setup and options reload)."""
-    global _verbose_logging
-    _verbose_logging = enabled
 
 
 def is_audio_enabled() -> bool:
     """Return True when the RTSP stream should advertise/carry the audio track."""
     return _audio_enabled
-
-
-def set_audio_enabled(enabled: bool) -> None:
-    """Set the audio-stream flag (called on setup and options reload)."""
-    global _audio_enabled
-    _audio_enabled = enabled

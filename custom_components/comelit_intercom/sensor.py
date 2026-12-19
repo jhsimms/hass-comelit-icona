@@ -84,7 +84,7 @@ class ComelitLastRingSensor(RestoreSensor):
     """Timestamp of the most recent doorbell ring (persisted across restarts)."""
 
     _attr_has_entity_name = True
-    _attr_name = "Last ring"
+    _attr_translation_key = "last_ring"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_icon = "mdi:bell-ring-outline"
 
@@ -103,6 +103,8 @@ class ComelitLastRingSensor(RestoreSensor):
 
     async def async_added_to_hass(self) -> None:
         """Restore the last ring time and subscribe to ring dispatches."""
+        await super().async_added_to_hass()
+
         last = await self.async_get_last_state()
         if last is not None and last.state not in (None, "unknown", "unavailable"):
             self._value = dt_util.parse_datetime(last.state)
@@ -128,7 +130,7 @@ class ComelitRingCountSensor(RestoreSensor):
     """Running count of doorbell rings (persisted across restarts)."""
 
     _attr_has_entity_name = True
-    _attr_name = "Ring count"
+    _attr_translation_key = "ring_count"
     _attr_icon = "mdi:bell-ring-outline"
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
 
@@ -146,12 +148,13 @@ class ComelitRingCountSensor(RestoreSensor):
 
     async def async_added_to_hass(self) -> None:
         """Restore the previous count and subscribe to rings."""
+        await super().async_added_to_hass()
+
         last = await self.async_get_last_sensor_data()
-        if last is not None and last.native_value is not None:
-            try:
-                self._count = int(last.native_value)
-            except (ValueError, TypeError):
-                self._count = 0
+
+        if last is not None:
+            self._count = _restore_count(last.native_value)
+
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
@@ -176,7 +179,7 @@ class ComelitEventsSourceSensor(ComelitEntity, SensorEntity):
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.entry.unique_id}_events_source"
 
-    _attr_name = "Events source"
+    _attr_translation_key = "events_source"
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ["local", "none"]
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -191,3 +194,10 @@ class ComelitEventsSourceSensor(ComelitEntity, SensorEntity):
         """Expose whether the entry can publish a ring."""
         manager = self.coordinator.events_manager
         return manager.source if manager else SOURCE_NONE
+
+
+def _restore_count(value: object) -> int:
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return 0

@@ -1,11 +1,11 @@
 """Exercise Core directly while the test plugin trails the pinned HA release."""
 
 import asyncio
+from unittest.mock import Mock
 
 import pytest
 from conftest import HOST, MOVED, SERIAL, TOKEN
 from homeassistant import config_entries, loader
-from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -20,7 +20,7 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
-from custom_components import comelit_intercom
+from custom_components.comelit_intercom import binary_sensor
 from custom_components.comelit_intercom.const import DOMAIN
 
 _DATA = {"host": HOST, "token": TOKEN}
@@ -29,7 +29,7 @@ _GATE_ID = f"{SERIAL}_door_SB100001_1"
 
 
 @pytest.fixture
-async def hass(tmp_path, monitor, monkeypatch):
+async def hass(tmp_path, monitor):
     """Service routing depends on the registry state at setup time."""
     core = HomeAssistant(str(tmp_path))
     core.config.skip_pip = True
@@ -39,8 +39,6 @@ async def hass(tmp_path, monitor, monkeypatch):
     for dependency in ("ffmpeg", "stream"):
         core.config.components.add(dependency)
 
-    monkeypatch.setattr(comelit_intercom, "PLATFORMS", [Platform.BUTTON, Platform.SENSOR])
-
     try:
         yield core
     finally:
@@ -49,6 +47,72 @@ async def hass(tmp_path, monitor, monkeypatch):
 
         await core.async_block_till_done()
         core.import_executor.shutdown()
+
+
+async def test_options(hass, monitor) -> None:
+    """Changing one monitor must leave the other listener attached."""
+    first = await _create(hass)
+    previous = first.runtime_data
+    monitor.info["serial-code"] = "other"
+
+    other = await _create(hass, MOVED)
+    unchanged = other.runtime_data
+    monitor.info["serial-code"] = SERIAL
+
+    await _disable_rings(hass, first)
+
+    assert first.runtime_data is not previous
+    assert first.runtime_data.events_manager is None
+    assert first.runtime_data.registered
+    assert other.runtime_data is unchanged and unchanged.events_manager is not None
+    assert previous.shared_client is None
+
+
+async def test_translations(hass, monitor) -> None:
+    """A valid strings file alone cannot guarantee that HA displays the names."""
+    monitor.vip["user-parameters"]["entrance-address-book"] = [{"apt-address": "SB100001", "name": "Front"}]
+
+    entry = await _create(hass)
+    registry = entity_registry.async_get(hass)
+    entities = entity_registry.async_entries_for_config_entry(registry, entry.entry_id)
+    assert {item.domain for item in entities} == {"binary_sensor", "button", "event", "sensor"}
+    assert all(item.translation_key and item.original_name for item in entities)
+
+    translated = translation.async_get_cached_translations(hass, "en", "entity")
+    assert translated[f"component.{DOMAIN}.entity.event.doorbell.state_attributes.event_type.state.missed_call"] == "Missed call"
+
+
+async def test_ring_after_poll_failure(hass, monitor) -> None:
+    """A healthy listener must keep publishing while the configuration poll is down."""
+    monitor.vip["user-parameters"]["entrance-address-book"] = [{"apt-address": "SB100001", "name": "Front"}]
+
+    entry = await _create(hass)
+    bridge = entry.runtime_data
+    bridge.last_update_success = False
+    bridge.async_update_listeners()
+    bridge.events_manager.handle_ring({"event_type": "ring", "caller": "B100001"})
+    await hass.async_block_till_done()
+
+    doorbell, = hass.states.async_all("event")
+    assert doorbell.state != "unavailable"
+    assert doorbell.attributes["event_type"] == "ring"
+
+
+async def test_unload(hass, monkeypatch) -> None:
+    """A delayed ring reset must not write state after the platform unloads."""
+    entry = await _create(hass)
+    bridge = entry.runtime_data
+    tasks = (bridge._listener._task, bridge.shared_client._receive_task, bridge._keepalive_task)
+
+    timer = Mock()
+    monkeypatch.setattr(binary_sensor, "async_call_later", timer)
+    bridge.events_manager.handle_ring({"event_type": "ring", "caller": "SB000001"})
+    await hass.async_block_till_done()
+    timer.assert_called_once()
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert all(task.done() for task in tasks)
+    timer.return_value.assert_called_once()
 
 
 async def test_identity_move(hass) -> None:
@@ -201,6 +265,14 @@ async def test_replace_credentials(hass, source) -> None:
     assert entry.state is config_entries.ConfigEntryState.LOADED
 
 
+async def _disable_rings(hass, entry):
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    await options.async_configure(form["flow_id"], {"enable_notifications": False, "verbose_logging": True})
+    await hass.async_block_till_done()
+    await entry.runtime_data._start_task
+
+
 async def _move(hass, entry):
     flow = hass.config_entries.flow
     context = {"source": "reconfigure", "entry_id": entry.entry_id}
@@ -225,10 +297,13 @@ async def _registries(hass):
     )
 
 
-async def _create(hass):
+async def _create(hass, host=HOST):
     flow = hass.config_entries.flow
     form = await flow.async_init(DOMAIN, context={"source": "user"})
-    result = await flow.async_configure(form["flow_id"], _DATA)
+    result = await flow.async_configure(form["flow_id"], {**_DATA, "host": host})
     await hass.async_block_till_done()
 
-    return result["result"]
+    entry = result["result"]
+    await entry.runtime_data._start_task
+
+    return entry

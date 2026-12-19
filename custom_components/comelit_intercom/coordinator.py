@@ -20,6 +20,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .const import (
     CONF_HOST,
     CONF_TOKEN,
+    CONF_VERBOSE_LOGGING,
     DEFAULT_PORT,
     DOMAIN,
     UPDATE_INTERVAL,
@@ -182,7 +183,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._keepalive_task = self.entry.async_create_background_task(
             self.hass, self._keepalive_loop(client), "comelit-keepalive"
         )
-        self.async_update_listeners()
+        self._report_health()
 
     async def _authenticate(self, client: IconaBridgeClient) -> None:
         if await client.authenticate(self.token) != _GRANTED:
@@ -243,9 +244,15 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         finally:
             self._renewing = False
 
+    def _report_health(self) -> None:
+        if self.entry.options.get(CONF_VERBOSE_LOGGING, False):
+            _LOGGER.debug("CTPP registration active=%s", self.registered)
+
+        self.async_update_listeners()
+
     def _on_shared_disconnect(self) -> None:
         self._gate_channel = None
-        self.async_update_listeners()
+        self._report_health()
 
         if self._shutdown or self._reconnecting or (self._reconnect_task and not self._reconnect_task.done()):
             return

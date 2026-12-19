@@ -68,8 +68,14 @@ class ComelitDoorbellEvent(ComelitEntity, EventEntity):
         super().__init__(coordinator)
         self._matcher = matcher
         self._initial_payload = initial_payload
-        self._attr_name = name
+        self._attr_translation_key = "floor" if key == "floor" else "doorbell"
+        self._attr_translation_placeholders = {"name": name}
         self._attr_unique_id = f"{coordinator.entry.unique_id}_doorbell_{key}"
+
+    @property
+    def available(self) -> bool:
+        """A failed poll can coexist with a working doorbell registration."""
+        return self.coordinator.registered
 
     def matches(self, caller: str) -> bool:
         """Return True if a ring from *caller* belongs to this doorbell."""
@@ -114,7 +120,7 @@ def _entrances(coordinator: ComelitDataUpdateCoordinator) -> dict[str, ComelitDo
         f"entrance_{address}": ComelitDoorbellEvent(
             coordinator,
             key=f"entrance_{address}",
-            name=item.get("name") or "Entrance",
+            name=item.get("name") or address,
             matcher=lambda caller, addr=address: address_matches(caller, addr),
         )
         for item in books.get("entrance-address-book", [])
@@ -148,7 +154,7 @@ def _add_caller(
         return
 
     created[key] = ComelitDoorbellEvent(
-        coordinator, key, "Floor call" if floor else caller,
+        coordinator, key, caller,
         lambda addr: address_matches(addr, caller), payload,
     )
 
