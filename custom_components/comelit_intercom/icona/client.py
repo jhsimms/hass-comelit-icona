@@ -26,11 +26,12 @@ from .protocol import (
     parse_command_response,
 )
 
-_LOGGER = logging.getLogger(__name__)
-
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 30
 IDLE_TIMEOUT = 300
+
+_LOGGER = logging.getLogger(__name__)
+_OPEN_SEQUENCE = 1
 
 
 class IconaBridgeClient:
@@ -334,34 +335,11 @@ class IconaBridgeClient:
             name: Internal key for tracking this channel.
             wire_name: Protocol name sent on the wire (defaults to name).
         """
-        protocol_name = wire_name or name
-        request_id = self._next_request_id()
-        seq = 1  # Device expects sequence=1 for all channel opens
-        if is_verbose_logging():
-            _LOGGER.debug(
-                "Opening channel %s (wire=%s): type=%d, request_id=%d, seq=%d, extra=%s",
-                name,
-                protocol_name,
-                int(channel_type),
-                request_id,
-                seq,
-                extra_data,
-            )
-        channel = Channel(
-            name=name,
-            channel_type=channel_type,
-            request_id=request_id,
-        )
+        channel = Channel(name, channel_type, self._next_request_id())
         self._channels[name] = channel
+        await self._send(_open_packet(channel, extra_data, trailing_byte, wire_name))
 
-        packet = encode_channel_open(protocol_name, channel_type, seq, request_id, extra_data, trailing_byte)
-        await self._send(packet)
-
-        # Wait for the channel to be opened by the received loop
-        try:
-            await asyncio.wait_for(channel.open_event.wait(), timeout=READ_TIMEOUT)
-        except TimeoutError:
-            raise ProtocolError(f"Timeout waiting for channel {name} to open")
+        await _wait_for_open(channel)
 
         return channel
 
@@ -472,3 +450,23 @@ class IconaBridgeClient:
             raise ProtocolError(f"Timeout waiting for response on {channel.name}") from err
         finally:
             self._callbacks.pop(key, None)
+
+
+def _open_packet(
+    channel: Channel, extra_data: str | None, trailing_byte: int, wire_name: str | None
+) -> bytes:
+    return encode_channel_open(
+        wire_name or channel.name,
+        channel.channel_type,
+        _OPEN_SEQUENCE,
+        channel.request_id,
+        extra_data,
+        trailing_byte,
+    )
+
+
+async def _wait_for_open(channel: Channel) -> None:
+    try:
+        await asyncio.wait_for(channel.open_event.wait(), timeout=READ_TIMEOUT)
+    except TimeoutError as err:
+        raise ProtocolError(f"Timeout waiting for channel {channel.name} to open") from err

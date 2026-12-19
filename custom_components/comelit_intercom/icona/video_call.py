@@ -18,8 +18,8 @@ from .models import DeviceConfig
 from .protocol import (
     device_request_ack_timestamp,
     encode_answer_peer,
-    encode_call_ack,
     encode_call_accepted,
+    encode_call_ack,
     encode_call_init,
     encode_call_response_ack,
     encode_rtpc2_ready,
@@ -36,17 +36,16 @@ from .vip_listener import (
     parse_ctpp_message,
 )
 
+VIDEO_RESPONSE_TIMEOUT = 5.0  # device can be slow to respond to CTPP signaling
+VIDEO_SESSION_TIMEOUT = 120.0
+VIDEO_READY_TIMEOUT = 6.0  # max wait for first media packet after signaling
+
 _LOGGER = logging.getLogger(__name__)
 
 _TIMESTAMP_MASK = 0xFFFFFFFF
 _UDPM_REPLY = struct.Struct("<16xH")
 _HANGUP_ZERO = 0x1840
 
-VIDEO_RESPONSE_TIMEOUT = 5.0  # device can be slow to respond to CTPP signaling
-VIDEO_SESSION_TIMEOUT = 120.0
-VIDEO_READY_TIMEOUT = 6.0  # max wait for first media packet after signaling
-
-# CTPP message counter increment constants (from PCAP analysis)
 # Bytes [4-5] in CTPP body encode two independent sub-counters:
 #   byte[4] increments by 1 → adds 0x00010000 to the LE32 timestamp field
 #   byte[5] increments by 1 → adds 0x01000000 to the LE32 timestamp field

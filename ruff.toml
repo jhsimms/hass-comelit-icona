@@ -1,9 +1,5 @@
 # Ruff config for the Comelit ICONA integration.
-target-version = "py312"
-
-# The icona/ subpackage is vendored third-party code (from
-# antoiba86/hass-comelit-intercom-local) — kept intact, not linted here.
-extend-exclude = ["custom_components/comelit_intercom/icona"]
+target-version = "py314"
 
 [lint]
 select = ["E", "F", "I", "B", "UP"]
