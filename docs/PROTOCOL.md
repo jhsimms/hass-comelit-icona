@@ -106,7 +106,7 @@ Ring/event frames (device → client):
 
 | prefix | action | meaning |
 |:------:|:------:|---------|
-| `0x18C0` | `0x0028` | incoming call (ring) |
+| `0x18C0` | variable | incoming call with `PP` or `FF` tag |
 | `0x1860` | `0x0001` | IN_ALERTING (ring) |
 | `0x1840` | `0x0000` | call ended unanswered (missed call) |
 | `0x1860` | `0x0003` | door opened / FSM |
@@ -115,6 +115,9 @@ Ring/event frames (device → client):
 The **caller** VIP address in the frame identifies the source: an entrance panel
 (e.g. `00000100`) vs the apartment's own floor/"Etagen" station (`apt-address` +
 sub, e.g. `00000B060`).
+
+For `0x18C0`, the observed `0x0028` at offset six may be a payload length.
+Use the origin tag to distinguish a call from a gate reply.
 
 **Floor-call origin tag (6741W).** On kit/single-house firmware the floor-door
 ring carries the **entrance panel's** address as the caller — byte-identical to a

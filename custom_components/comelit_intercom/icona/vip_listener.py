@@ -1,33 +1,4 @@
-"""VIP event listener — attaches to a persistent CTPP channel for ring events.
-
-This is the cloud-free doorbell path. The Comelit device delivers incoming
-calls (doorbell rings) as binary VIP messages on a persistently registered
-CTPP channel. Unlike the old raw-socket ``local_events`` implementation, this
-listener ATTACHES to the CTPP channel already opened and initialised on the
-shared :class:`IconaBridgeClient` by the coordinator — it never opens a second
-CTPP registration (two registrations on one ViP identity make the device drop
-video after ~3s).
-
-Adapted from antoiba86/hass-comelit-intercom-local's ``vip_listener.py`` with
-two deliberate changes so it drops into this integration unchanged elsewhere:
-
-  * Model-agnostic caller extraction. antoiba only parses ``SB``-prefixed
-    addresses (6741W ``MSVF``). The 6742W (``MnWi``) reports purely numeric
-    VIP addresses (e.g. ``00000100``), so we fall back to a generic hex
-    matcher — matching the behaviour of the old ``local_events`` listener.
-  * The ring callback receives a plain dict ``{caller, source, event_type}``
-    (what :class:`ComelitEventsManager._handle_ring` expects) instead of a
-    ``PushEvent`` dataclass.
-
-Wire facts (verified live, unchanged from the raw-socket implementation):
-  * CTPP is opened with ``apt-address + apt-subaddress`` (the subaddress must
-    match the authenticated identity). The coordinator does that open + init.
-  * ``0x1860/0x0010`` is the device's periodic registration renewal — we must
-    answer with an ACK pair (``0x1800`` + ``0x1820``) whose timestamp is the
-    coordinator's CTPP ``init_ts + 0x01010000`` (see ``ctpp._VIP_ACK_TS_INCR``).
-  * A ring arrives as ``0x18C0`` (call init, action ``0x0028``) or
-    ``0x1860/0x0001`` (IN_ALERTING). ``0x1840/0x0000`` is a missed call.
-"""
+"""Local VIP call handling adapted from antoiba86/hass-comelit-intercom-local."""
 
 from __future__ import annotations
 
@@ -56,14 +27,22 @@ PREFIX_CALL_INIT = 0x18C0
 # VIP FSM action codes (carried in 0x1860 messages).
 ACTION_IDLE = 0x0000
 ACTION_IN_ALERTING = 0x0001  # incoming call / doorbell ring
-ACTION_CALL_INIT = 0x0028  # action carried in 0x18C0 call-init frames
-ACTION_REGISTRATION_RENEWAL = 0x0010  # device keepalive — must ACK 0x1800+0x1820
+ACTION_REGISTRATION_RENEWAL = 0x0010
 
 MIN_MSG_SIZE = 8
+
+_ACTION = struct.Struct(">6xH")
+_FLAGS = struct.Struct(">8xH")
+_HEAD = struct.Struct("<HI")
 _STAMP_MASK = 0xFFFFFFFF
 _DEDUP_WINDOW = 8.0
 _MISSED_WINDOW = 45.0
-_RING_TYPES = ((PREFIX_CALL_INIT, ACTION_CALL_INIT), (PREFIX_VIP_EVENT, ACTION_IN_ALERTING))
+_ENTRANCE_TAG = b"PP"
+_FLOOR_TAG = b"FF"
+_MARKER = bytes.fromhex("ffffffff")
+_TAG_SIZE = len(_FLOOR_TAG)
+_INIT_PREFIX = struct.pack("<H", PREFIX_CALL_INIT)
+_TAP_FLAGS = (0x0040, 0x002D)
 
 # Generic VIP address matcher — works for both numeric 6742W addresses
 # (00000100) and SB-prefixed 6741W addresses (SB100001).
@@ -75,33 +54,17 @@ def parse_ctpp_message(data: bytes) -> dict | None:
     if len(data) < MIN_MSG_SIZE:
         return None
 
-    prefix = struct.unpack_from("<H", data, 0)[0]
-    timestamp = struct.unpack_from("<I", data, 2)[0]
-    action = struct.unpack_from(">H", data, 6)[0]
+    prefix, timestamp = _HEAD.unpack_from(data)
+    marker = data.rfind(_MARKER, MIN_MSG_SIZE)
 
-    result: dict = {
+    return {
         "prefix": prefix,
         "timestamp": timestamp,
-        "action": action,
-        "raw": data,
+        "action": _ACTION.unpack_from(data)[0],
+        "flags": _FLAGS.unpack_from(data)[0] if len(data) >= _FLAGS.size else None,
+        "addresses": [part.decode("ascii") for part in _ADDR_RE.findall(data[MIN_MSG_SIZE:])],
+        "call_tag": data[marker - _TAG_SIZE : marker] if marker >= MIN_MSG_SIZE + _TAG_SIZE else None,
     }
-    if len(data) >= 10:
-        result["flags"] = struct.unpack_from(">H", data, 8)[0]
-
-    addresses: list[str] = []
-    for m in _ADDR_RE.finditer(data):
-        addresses.append(m.group(0).decode("ascii", errors="replace"))
-    result["addresses"] = addresses
-
-    # Call-origin tag: the two ASCII bytes immediately before the 0xFFFFFFFF
-    # marker. On the 6741W the floor-call ring carries the entrance panel's
-    # address as the caller — byte-identical to a building-door ring — so the
-    # address can't distinguish them. This tag is the only stable
-    # discriminator: "PP" = entrance panel, "FF" = floor door ("fuoriporta").
-    # See issue #45.
-    marker = data.find(b"\xff\xff\xff\xff")
-    result["call_tag"] = data[marker - 2 : marker] if marker >= 2 else None
-    return result
 
 
 def _extract_caller(addresses: list[str], our_apt: str) -> str:
@@ -209,14 +172,14 @@ class VipEventListener:
     async def _process_message(self, data: bytes) -> None:
         msg = parse_ctpp_message(data)
 
-        if msg is None:
+        if _ignore_frame(data, msg):
             return
 
         kind = msg["prefix"], msg["action"]
 
         if kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
             await self._send_renewal_ack(msg["addresses"])
-        elif kind in _RING_TYPES:
+        elif msg["prefix"] == PREFIX_CALL_INIT or kind == (PREFIX_VIP_EVENT, ACTION_IN_ALERTING):
             await self._send_renewal_ack(msg["addresses"])
             self._last_ring_mono = time.monotonic()
             self._fire(msg["addresses"], "ring", msg.get("call_tag"))
@@ -280,7 +243,7 @@ class VipEventListener:
 
     def _fire(self, addresses: list[str], event_type: str, call_tag: bytes | None = None) -> None:
         # On a 6741W the floor and entrance can share an address (issue #45).
-        caller = self._apt if call_tag == b"FF" and self._apt else _extract_caller(addresses, self._apt)
+        caller = self._apt if call_tag == _FLOOR_TAG and self._apt else _extract_caller(addresses, self._apt)
         key = f"{event_type}:{caller}"
 
         now = time.monotonic()
@@ -296,3 +259,16 @@ class VipEventListener:
             )
         except Exception:
             _LOGGER.exception("Error in VIP event callback")
+
+
+def _ignore_frame(data: bytes, msg: dict | None) -> bool:
+    if not data.startswith(_INIT_PREFIX):
+        return msg is None
+
+    if msg and msg["call_tag"] in (_ENTRANCE_TAG, _FLOOR_TAG):
+        return False
+
+    if not msg or msg["flags"] not in _TAP_FLAGS:
+        _LOGGER.warning("Unrecognized opcode 0x%04X length %d", PREFIX_CALL_INIT, len(data))
+
+    return True

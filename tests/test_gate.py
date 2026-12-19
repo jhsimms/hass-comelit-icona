@@ -73,6 +73,25 @@ async def test_camera_probe(bridge, monitor, monkeypatch, probe: str) -> None:
     assert "camera" not in forwarded
 
 
+@pytest.mark.parametrize(("tag", "caller"), [(b"PP", _FIRST), (b"FF", "SB000001")])
+async def test_call_tag(bridge, tag, caller) -> None:
+    """Call length can vary while the origin tag stays stable."""
+    frame = _RING.replace(b"PP", tag).replace(bytes.fromhex("0028"), bytes.fromhex("0029"))
+    await bridge.events_manager._local._process_message(frame)
+    bridge.hass.bus.async_fire.assert_called_once()
+    assert bridge.hass.bus.async_fire.call_args.args[1]["caller"] == caller
+
+
+async def test_unknown_call_tag(bridge, caplog) -> None:
+    """Unknown variants need diagnostics without leaking their payload."""
+    frame = _RING.replace(b"PP", b"XX") + TOKEN.encode()
+    caplog.clear()
+    await bridge.events_manager._local._process_message(frame)
+    assert caplog.messages == [f"Unrecognized opcode 0x18C0 length {len(frame)}"]
+    assert caplog.records[0].levelno == logging.WARNING
+    bridge.hass.bus.async_fire.assert_not_called()
+
+
 async def test_ring_then_press(bridge, monitor, monkeypatch) -> None:
     """A ring notification needs immediate access to the shared registration."""
     bridge.vip_config["user-parameters"]["entrance-address-book"] = [_door(_FIRST)]
