@@ -491,6 +491,16 @@ async def test_identity_shared(bridge, monitor) -> None:
     assert monitor.control == controls
 
 
+@pytest.mark.parametrize("field", ["apt-address", "apt-subaddress"])
+async def test_incomplete_vip(bridge, monitor, field) -> None:
+    """A partial configuration must not poison the next reconnect."""
+    previous = bridge.vip_config
+    del monitor.vip[field]
+    await bridge.async_refresh()
+    assert not bridge.last_update_success
+    assert bridge.vip_config is previous
+
+
 async def test_auth_denied(monitor) -> None:
     """Failed authentication must stop setup before CTPP registration."""
     entry = _entry()

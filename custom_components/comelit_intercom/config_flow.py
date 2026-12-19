@@ -27,6 +27,7 @@ from .const import (
 from .icona.client import IconaBridgeClient
 from .icona.exceptions import ComelitError
 from .icona.identity import MonitorId, mac_id, monitor_id
+from .opener import registration_config
 
 type _Step = Literal["user", "reauth_confirm", "reconfigure"]
 
@@ -35,6 +36,7 @@ class _Error(StrEnum):
     AUTH = "invalid_auth"
     CONNECT = "cannot_connect"
     IDENTITY = "missing_identity"
+    ADDRESS = "invalid_address"
 
 
 
@@ -191,10 +193,8 @@ async def _check_monitor(client: IconaBridgeClient, token: str) -> _Error | Moni
         if await client.authenticate(token) != _GRANTED:
             return _Error.AUTH
 
-        config = await client.get_config()
-
-        if not config or not isinstance(config.get("vip"), dict):
-            return _Error.CONNECT
+        if registration_config(await client.get_config()) is None:
+            return _Error.ADDRESS
 
         return monitor_id(await client.get_server_info()) or _Error.IDENTITY
     finally:

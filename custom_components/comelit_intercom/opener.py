@@ -71,7 +71,7 @@ class OutputIndex(int):
     """Only decimal suffixes that fit the destination field can select a relay."""
 
     def __new__(cls, raw: object) -> Self | None:
-        if isinstance(raw, (int, str)) and _SUFFIX.fullmatch(str(raw)):
+        if _valid_suffix(raw):
             return super().__new__(cls, raw)
 
         return None
@@ -102,6 +102,19 @@ class Outcome:
     reason: NotSentReason | Rejection | None = None
     frames_written: int = 0
     frames_total: int = 0
+
+
+def registration_config(config: dict) -> dict | None:
+    """Validate both parts of the local CTPP address before replacing the book."""
+    vip = config.get("vip")
+
+    if not isinstance(vip, dict) or not isinstance(vip.get("user-parameters", {}), dict):
+        return None
+
+    if Address(vip.get("apt-address")) is None or not _valid_suffix(vip.get("apt-subaddress")):
+        return None
+
+    return vip
 
 
 def openers(vip: dict[str, Any]) -> dict[Opener, str]:
@@ -200,9 +213,13 @@ def _match_address(vip: dict, target: Opener, peers: list[dict]) -> bool | None:
 
 
 def _tap(home: Address, sub: object, target: Opener, seed: int) -> Command | Outcome:
-    if not isinstance(sub, (int, str)) or not _SUFFIX.fullmatch(str(sub)):
+    if not _valid_suffix(sub):
         return Outcome(Status.REJECTED, Rejection.INVALID)
 
     registration, frames = build_peer_open_frames(home, str(sub), target.address, target.output, seed)
 
     return Command(frames, registration)
+
+
+def _valid_suffix(raw: object) -> bool:
+    return isinstance(raw, (int, str)) and _SUFFIX.fullmatch(str(raw)) is not None

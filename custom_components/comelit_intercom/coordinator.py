@@ -40,6 +40,7 @@ from .opener import (
     command_for,
     decide,
     delivery,
+    registration_config,
 )
 from .video_stream import ComelitStreamManager
 
@@ -290,12 +291,12 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._shutdown = False
 
     async def _load_config(self) -> dict[str, Any]:
-        config = await self.client.get_config()
+        vip = registration_config(await self.client.get_config())
 
-        if not config or "vip" not in config:
-            raise UpdateFailed("Missing monitor configuration")
+        if vip is None:
+            raise UpdateFailed("Invalid monitor address")
 
-        self.vip_config = config["vip"]
+        self.vip_config = vip
 
         books = self.vip_config.get("user-parameters", {})
 

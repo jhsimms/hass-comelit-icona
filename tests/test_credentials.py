@@ -36,6 +36,15 @@ async def test_saved_fields(monitor) -> None:
     assert result["data"] == _DATA
 
 
+@pytest.mark.parametrize("field", ["apt-address", "apt-subaddress"])
+async def test_incomplete_vip(monitor, field) -> None:
+    """A missing registration address would leave an unusable entry after setup."""
+    del monitor.vip[field]
+
+    result = await _flow().async_step_user(dict(_INPUT))
+    assert result.get("errors") == {"base": "invalid_address"}
+
+
 async def test_invalid_token(monitor) -> None:
     """Invalid input must stay local because the bridge uses plaintext."""
     result = await _flow().async_step_user({"host": HOST, "token": _BAD_TOKEN})
