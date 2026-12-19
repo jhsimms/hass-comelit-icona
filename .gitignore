@@ -42,3 +42,4 @@ Thumbs.db
 .nox/
 coverage.xml
 *.cover
+.venv/

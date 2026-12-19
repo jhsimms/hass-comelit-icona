@@ -225,3 +225,15 @@ Integration → **Configure**:
 ## License
 
 See [LICENSE](LICENSE).
+
+## Development
+
+With Python 3.14 and uv installed, run the offline monitor tests and lint checks
+from the repository root.
+
+```sh
+uv run pytest
+uv run ruff check
+```
+
+The tests use an in-memory transport. They run without a device or credentials.
