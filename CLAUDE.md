@@ -22,7 +22,7 @@ The October test plugin depends on a logger API that this Core release removed.
   Polls use their own connection.
 - `coordinator.py` manages the shared CTPP channel. Polling and registration
   must never actuate a relay.
-- `opener.py` checks the relay identity and peer mapping.
+- `icona/address_book.py` checks the relay identity and peer mapping.
   `icona/tap_door.py` builds the command.
 - `button.py` reports submission or raises a translated error.
   `sensor.py` exposes the last outcome.

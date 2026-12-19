@@ -26,6 +26,7 @@ from .const import (
     DOMAIN,
     UPDATE_INTERVAL,
 )
+from .icona.address_book import Opener, registration_config
 from .icona.channels import Channel, ChannelType
 from .icona.client import IconaBridgeClient
 from .icona.exceptions import ComelitError, ProtocolError
@@ -35,13 +36,11 @@ from .icona.vip_listener import REGISTRATION_TIMEOUT, CallHistory, VipEventListe
 from .opener import (
     Command,
     NotSentReason,
-    Opener,
     Outcome,
     Status,
     command_for,
     decide,
     delivery,
-    registration_config,
 )
 from .video_stream import ComelitStreamManager
 

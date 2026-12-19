@@ -25,10 +25,10 @@ from .const import (
     CONF_VERBOSE_LOGGING,
     DOMAIN,
 )
+from .icona.address_book import registration_config
 from .icona.client import IconaBridgeClient
 from .icona.exceptions import ComelitError
 from .icona.identity import MonitorId, mac_id, monitor_id, monitor_mac
-from .opener import registration_config
 
 type _Step = Literal["user", "reauth_confirm", "reconfigure"]
 

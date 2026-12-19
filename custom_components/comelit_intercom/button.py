@@ -12,7 +12,8 @@ from . import ComelitConfigEntry
 from .const import DOMAIN
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .opener import Opener, Outcome, Status, openers
+from .icona.address_book import Opener, openers
+from .opener import Outcome, Status
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -2,18 +2,21 @@
 
 import pytest
 
-from custom_components.comelit_intercom.opener import (
-    DUPLICATE_SECONDS,
+from custom_components.comelit_intercom.icona.address_book import (
     Address,
     Kind,
-    NotSentReason,
-    Outcome,
     OutputIndex,
     Rejection,
+    inspect_book,
+    openers,
+)
+from custom_components.comelit_intercom.opener import (
+    DUPLICATE_SECONDS,
+    NotSentReason,
+    Outcome,
     Status,
     command_for,
     decide,
-    openers,
 )
 
 _SEED = 0x01020304
@@ -41,6 +44,21 @@ _TAP_REQUEST = (
     + bytes.fromhex("01000000")
     + _TAP_TRAILER
 )
+
+def test_inspection() -> None:
+    """Hiding rejected rows would leave the owner guessing why a button is missing."""
+    vip = _vip()
+    door, actuator = inspect_book(vip)
+    assert door.peer and door.rejection is None
+    assert not actuator.peer and actuator.rejection == _command(vip, Kind.ACTUATOR).reason
+
+    doors = vip["user-parameters"]["opendoor-address-book"]
+    doors.extend([doors[0], {"apt-address": _GATE, "output-index": "bad"}])
+
+    first, duplicate, malformed, _ = inspect_book(vip)
+    assert first == duplicate and first.rejection == Rejection.INVALID
+    assert malformed.output is None and malformed.rejection == Rejection.INVALID
+
 
 def test_tap() -> None:
     """A TAP request needs two pairs with the same transaction stamp."""
