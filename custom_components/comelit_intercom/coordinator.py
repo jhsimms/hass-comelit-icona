@@ -23,11 +23,11 @@ from .const import (
     CONF_VERBOSE_LOGGING,
     DEFAULT_PORT,
     DOMAIN,
-    UPDATE_INTERVAL,
 )
 from .icona.address_book import Opener, registration_config
 from .icona.channels import Channel
 from .icona.client import IconaBridgeClient
+from .icona.const import POLL_INTERVAL, POLL_TIMEOUT
 from .icona.ctpp import RENEWAL_INTERVAL, open_control, stamps
 from .icona.exceptions import ComelitError, ProtocolError
 from .icona.identity import monitor_id
@@ -45,7 +45,7 @@ from .video_stream import ComelitStreamManager
 
 _LOGGER = logging.getLogger(__name__)
 _COMMAND_SECONDS = 2.0
-_POLL_SECONDS = 20.0
+_POLL_SECONDS = POLL_TIMEOUT
 _TAP_SETTLE_SECONDS = 0.20
 _CTPP = "CTPP"
 
@@ -74,7 +74,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Class to manage fetching Comelit data."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=timedelta(seconds=UPDATE_INTERVAL))
+        super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=timedelta(seconds=POLL_INTERVAL))
         self.entry = entry
         self.host = entry.data[CONF_HOST]
         self.port = DEFAULT_PORT

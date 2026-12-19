@@ -1,5 +1,8 @@
 """Shared constants and runtime switches for the local protocol."""
 
+POLL_INTERVAL = 300
+POLL_TIMEOUT = 20.0
+
 VIDEO_WIDTH = 800
 VIDEO_HEIGHT = 480
 VIDEO_FPS = 16

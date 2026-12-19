@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import HOST, TOKEN, _body, _request_id
+from conftest import HOST, TOKEN, Monitor, _body, _request_id
 
 _SCRIPT = Path("tools/probe.py")
 
@@ -37,6 +37,10 @@ _BAD_STAMP = bytes.fromhex("0018 01020304 0000")
 _SHORT = 0.01
 _LIMIT = 1
 _CHANNELS = 5
+
+_POLL_CHANNELS = 3
+_POLL_CADENCE = 300
+_POLL_ARGS = ["probe.py", "--host", HOST, "--minutes", "15", "--poll"]
 
 
 @pytest.fixture
@@ -173,6 +177,109 @@ async def test_no_token(probe, monitor, monkeypatch) -> None:
     assert monitor.connections == 0
 
 
+async def test_poll(probe, monitor, monkeypatch, capsys) -> None:
+    """A shared frame log could hide a second registration on the polling socket."""
+    monkeypatch.setattr(sys, "argv", _POLL_ARGS)
+
+    args = probe._arguments()
+    assert probe.POLL_INTERVAL == _POLL_CADENCE
+
+    secondary = Monitor()
+    done = _watch_poll(probe, monkeypatch, monitor, secondary)
+    await _poll_session(probe, args, done)
+
+    out = capsys.readouterr().out
+    assert "poll ok registration=confirmed" in out
+    assert TOKEN not in out
+    _assert_read_only(monitor)
+    _assert_poll_reads(secondary)
+
+
+async def test_poll_error(probe, monitor, monkeypatch, capsys) -> None:
+    """A failed poll must leave the call reader alive and hide the exception text."""
+    monkeypatch.setattr(sys, "argv", _POLL_ARGS)
+
+    secondary = Monitor()
+    done = _watch_poll(probe, monkeypatch, monitor, secondary)
+
+    def _fail(request):
+        raise RuntimeError(TOKEN)
+
+    monkeypatch.setattr(secondary, "_json", _fail)
+    await _poll_session(probe, probe._arguments(), done)
+
+    out, err = capsys.readouterr()
+    assert "poll error=RuntimeError registration=confirmed" in out
+    assert TOKEN not in out + err
+    assert not secondary.control and secondary.writer.close.called
+    _assert_read_only(monitor)
+
+
+async def test_poll_disconnect(probe, monitor, monkeypatch, capsys) -> None:
+    """Another login might displace the held session before the poll finishes."""
+    secondary = Monitor()
+    _watch_poll(probe, monkeypatch, monitor, secondary)
+
+    original = secondary._json
+
+    def _displace(request):
+        if request["message"] == "access":
+            monitor.reader.feed_eof()
+        return original(request)
+
+    monkeypatch.setattr(secondary, "_json", _displace)
+    assert not await asyncio.wait_for(probe.run(HOST, _LIMIT, poll=True), _LIMIT)
+
+    out = capsys.readouterr().out
+    assert "registration=disconnected" in out and "CTPP disconnected" in out
+    assert monitor.writer.close.called and secondary.writer.close.called
+    assert not secondary.control
+
+
+def _watch_poll(probe, monkeypatch, primary, secondary):
+    async def _connect(*args):
+        return await (secondary if primary.connections else primary).connect(*args)
+
+    done = asyncio.Event()
+    emit = probe._print
+
+    def _observe(line):
+        emit(line)
+
+        if "poll " in line and "registration=" in line:
+            done.set()
+
+    monkeypatch.setattr(asyncio, "open_connection", _connect)
+    monkeypatch.setattr(probe, "_print", _observe)
+    monkeypatch.setattr(probe, "POLL_INTERVAL", _SHORT)
+
+    return done
+
+
+async def _poll_session(probe, args, done):
+    task = asyncio.create_task(probe.run(args.host, args.minutes, poll=args.poll))
+
+    try:
+        await asyncio.wait_for(done.wait(), _LIMIT)
+        assert not task.done()
+    finally:
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def _assert_poll_reads(secondary):
+    assert secondary.connections == 1
+    assert secondary.writer.close.called and not secondary.control
+
+    bodies = [_body(packet) for packet in secondary.frames]
+    assert [json.loads(body)["message"] for body in bodies if body.startswith(b"{")] == [
+        "access", "server-info", "get-configuration"
+    ]
+    assert sum(body.startswith(_CLOSE) for body in bodies) == _POLL_CHANNELS
+
+
 def _assert_traffic(out):
     assert "ring PP" in out and "ring FF" in out and "unrecognized" in out
     assert "channel=CSPB opcode=0x1234" in out and "CSPB=1" in out
@@ -215,6 +322,8 @@ def _channel(monitor, name):
 
 
 def _assert_read_only(monitor):
+    assert monitor.connections == 1
+
     bodies = [_body(packet) for packet in monitor.frames]
     assert [json.loads(body)["message"] for body in bodies if body.startswith(b"{")] == [
         "access", "server-info", "get-configuration"

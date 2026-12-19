@@ -20,8 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components"
 
 from icona.address_book import BookRow, inspect_book, registration_config
 from icona.client import IconaBridgeClient
+from icona.const import POLL_INTERVAL, POLL_TIMEOUT
 from icona.ctpp import RENEWAL_INTERVAL, open_control, stamps
-from icona.exceptions import ComelitError
+from icona.exceptions import AuthenticationError, ComelitError, ProtocolError
 from icona.identity import monitor_id
 from icona.protocol import is_json_body
 from icona.vip_listener import (
@@ -47,7 +48,7 @@ _TAGS = {b"PP": "ring PP", b"FF": "ring FF"}
 _CONTROL_CHANNELS = ("CSPB", "CTPP")
 
 
-async def run(host: str, minutes: float) -> bool:
+async def run(host: str, minutes: float, *, poll: bool = False) -> bool:
     """Inspect the monitor using the environment credential for this process."""
     token = os.environ.get("COMELIT_TOKEN", "")
 
@@ -55,17 +56,7 @@ async def run(host: str, minutes: float) -> bool:
         _print("Set COMELIT_TOKEN to a paired 32-digit hexadecimal token.")
         return False
 
-    report = _Report()
-    client = IconaBridgeClient(host, on_frame=report.frame)
-
-    try:
-        return await _inspect(client, token, minutes)
-    except Exception as err:
-        _print(f"Probe stopped ({type(err).__name__})")
-        return False
-    finally:
-        await _close(client)
-        report.summary()
+    return await _Probe(host, token).inspect(minutes, poll)
 
 
 def main() -> int:
@@ -73,7 +64,7 @@ def main() -> int:
     args = _arguments()
 
     try:
-        return 0 if asyncio.run(run(args.host, args.minutes)) else 1
+        return 0 if asyncio.run(run(args.host, args.minutes, poll=args.poll)) else 1
     except KeyboardInterrupt:
         _print("Stopped")
         return 0
@@ -89,6 +80,10 @@ class _Report:
         self._counts[channel] += 1
         _print(self._timed_frame(channel, body))
 
+    def poll_frame(self, channel: str, body: bytes) -> None:
+        """Separate the short connection from the held registration in the trace."""
+        self.frame(f"poll/{channel}", body)
+
     def summary(self) -> None:
         """Include idle channels so silence is visible."""
         _print("Frames " + " ".join(f"{name}={n}" for name, n in sorted(self._counts.items())))
@@ -97,57 +92,135 @@ class _Report:
         return f"+{time.monotonic() - self._start:.3f}s {_frame_line(channel, body)}"
 
 
-async def _inspect(client: IconaBridgeClient, token: str, minutes: float) -> bool:
-    await client.connect()
+class _Probe:
+    def __init__(self, host: str, token: str) -> None:
+        self._report = _Report()
+        self._client = IconaBridgeClient(host, on_frame=self._report.frame)
+        self._token = token
+        self._lost = asyncio.Event()
+        self._confirmed = False
 
-    if await client.authenticate(token) != _ACCESS_GRANTED:
-        _print("Authentication refused")
-        return False
-
-    _server_info(await client.get_server_info(), token)
-
-    config = await client.get_config()
-    vip = registration_config(config)
-    _books(config.get("vip"))
-
-    if vip is None:
-        _print("Missing or invalid apartment address or subaddress")
-        return False
-
-    return await _listen(client, vip, minutes)
-
-
-async def _listen(client: IconaBridgeClient, vip: dict, minutes: float) -> bool:
-    apt, sub = vip["apt-address"], vip["apt-subaddress"]
-    channel = await open_control(client, apt, sub)
-
-    lost = asyncio.Event()
-    listener = VipEventListener(
-        client, channel, apt, sub, None, CallHistory(), lost.set, on_reply=_print,
-    )
-
-    try:
-        return await _session(listener, lost, stamps(int(time.time())), minutes)
-    finally:
-        await listener.stop()
-
-
-async def _session(listener: VipEventListener, lost: asyncio.Event, seeds: Iterator[int], minutes: float) -> bool:
-    confirmed = await _register(listener, next(seeds), "registration")
-    deadline = time.monotonic() + minutes * _SECONDS_PER_MINUTE
-
-    while (remaining := deadline - time.monotonic()) > 0:
+    async def inspect(self, minutes: float, poll: bool) -> bool:
+        """Close both sockets before reporting totals, including on interruption."""
         try:
-            await asyncio.wait_for(lost.wait(), min(remaining, RENEWAL_INTERVAL))
-            _print("CTPP disconnected")
+            vip = await self._discover()
 
+            if vip is None:
+                return False
+
+            return await self._listen(vip, minutes, poll)
+        except Exception as err:
+            _print(f"Probe stopped ({type(err).__name__})")
             return False
-        except TimeoutError:
-            if time.monotonic() < deadline:
-                renewed = await _register(listener, next(seeds), "renewal")
-                confirmed = renewed and confirmed
+        finally:
+            await _close(self._client)
+            self._report.summary()
 
-    return confirmed
+    async def _discover(self) -> dict | None:
+        await self._client.connect()
+
+        if await self._client.authenticate(self._token) != _ACCESS_GRANTED:
+            _print("Authentication refused")
+            return None
+
+        info = await self._client.get_server_info()
+        self._identity = monitor_id(info)
+        _server_info(info, self._token)
+
+        config = await self._client.get_config()
+        _books(config.get("vip"))
+
+        if (vip := registration_config(config)) is None:
+            _print("Missing or invalid apartment address or subaddress")
+
+        return vip
+
+    async def _listen(self, vip: dict, minutes: float, poll: bool) -> bool:
+        apt, sub = vip["apt-address"], vip["apt-subaddress"]
+        channel = await open_control(self._client, apt, sub)
+
+        listener = VipEventListener(
+            self._client, channel, apt, sub, None, CallHistory(), self._lost.set, on_reply=_print,
+        )
+
+        try:
+            return await self._session(listener, minutes, poll)
+        finally:
+            await listener.stop()
+
+    async def _session(self, listener: VipEventListener, minutes: float, poll: bool) -> bool:
+        seeds = stamps(int(time.time()))
+        self._confirmed = await _register(listener, next(seeds), "registration")
+
+        polling = asyncio.create_task(self._poll_loop(listener)) if poll else None
+
+        try:
+            return await self._renew(listener, seeds, minutes)
+        finally:
+            if polling:
+                polling.cancel()
+                await asyncio.gather(polling, return_exceptions=True)
+
+    async def _renew(self, listener: VipEventListener, seeds: Iterator[int], minutes: float) -> bool:
+        confirmed = self._confirmed
+        deadline = time.monotonic() + minutes * _SECONDS_PER_MINUTE
+
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                await asyncio.wait_for(self._lost.wait(), min(remaining, RENEWAL_INTERVAL))
+                _print("CTPP disconnected")
+
+                return False
+            except TimeoutError:
+                if time.monotonic() < deadline:
+                    self._confirmed = await _register(listener, next(seeds), "renewal")
+                    confirmed = self._confirmed and confirmed
+
+        return confirmed
+
+    async def _poll_loop(self, listener: VipEventListener) -> None:
+        while True:
+            await asyncio.sleep(POLL_INTERVAL)
+            _print("poll started")
+
+            try:
+                async with asyncio.timeout(POLL_TIMEOUT):
+                    await self._poll()
+
+                result = "ok"
+            except asyncio.CancelledError:
+                self._poll_result("error=CancelledError", listener)
+
+                raise
+            except Exception as err:
+                result = f"error={type(err).__name__}"
+
+            self._poll_result(result, listener)
+
+    async def _poll(self) -> None:
+        client = IconaBridgeClient(self._client.host, on_frame=self._report.poll_frame)
+
+        try:
+            await client.connect()
+
+            if await client.authenticate(self._token) != _ACCESS_GRANTED:
+                raise AuthenticationError
+
+            if monitor_id(await client.get_server_info()) != self._identity:
+                raise ProtocolError("Monitor identity changed")
+
+            if registration_config(await client.get_config()) is None:
+                raise ProtocolError("Invalid configuration")
+        finally:
+            await client.disconnect()
+
+    def _poll_result(self, result: str, listener: VipEventListener) -> None:
+        status = "confirmed" if self._confirmed else "unconfirmed"
+
+        if not listener.running:
+            status = "disconnected"
+
+        _print(f"poll {result} registration={status}")
 
 
 async def _register(listener: VipEventListener, stamp: int, label: Literal["registration", "renewal"]) -> bool:
@@ -256,6 +329,7 @@ def _classification(channel: str, frame: dict | None) -> str:
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("--host", required=True)
+    parser.add_argument("--poll", action="store_true", help="Poll configuration on a separate connection every five minutes.")
     parser.add_argument("--minutes", type=float, default=_DEFAULT_MINUTES)
 
     try:
