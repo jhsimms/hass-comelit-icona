@@ -390,25 +390,40 @@ async def test_diagnostic(bridge) -> None:
 
 
 @pytest.mark.parametrize("reason", ["connection_changed", "busy_video"])
-async def test_queued_owner(bridge, monitor, reason: str) -> None:
+@pytest.mark.parametrize("hold", [False, True])
+async def test_queued_owner(bridge, monitor, monkeypatch, reason: str, hold: bool) -> None:
     """An old client can still accept bytes after ownership has changed."""
-    opener = await _entity(bridge, _FIRST)
-    original = bridge._shared_client
+    if hold:
+        monkeypatch.setattr(coordinator, "_COMMAND_SECONDS", _DEADLINE)
 
-    async with bridge.ctpp_lock:
+    opener = await _entity(bridge, _FIRST)
+
+    with monkeypatch.context() as owner:
+        async with bridge.ctpp_lock:
+            task = asyncio.create_task(_press(opener))
+            await asyncio.sleep(0)
+            assert not task.done()
+            _change_owner(bridge, reason, owner)
+
+            if hold:
+                await asyncio.wait_for(task, _WAIT_LIMIT)
+
+        assert await task == reason
+
+    assert not _relay_frames(monitor, _FIRST)
+
+
+async def test_short_renewal(bridge, monitor, monkeypatch) -> None:
+    """Rejecting every overlap would lose valid presses during routine renewal."""
+    opener = await _entity(bridge, _FIRST)
+
+    async with _held_renewal(bridge, monkeypatch):
         task = asyncio.create_task(_press(opener))
         await asyncio.sleep(0)
         assert not task.done()
 
-        if reason == "connection_changed":
-            bridge._shared_client = Mock(connected=True)
-        else:
-            bridge.stream._session = Mock(active=True, stop=AsyncMock())
-
-    actual = await task
-    bridge._shared_client = original
-    assert actual == reason
-    assert not _relay_frames(monitor, _FIRST)
+    assert await task == "submitted"
+    assert _targets(monitor) == [_FIRST]
 
 
 async def test_keepalive_expiry(bridge, monitor, monkeypatch) -> None:
@@ -419,6 +434,13 @@ async def test_keepalive_expiry(bridge, monitor, monkeypatch) -> None:
         assert await _press(await _entity(bridge, _FIRST)) == "busy_keepalive"
 
     assert not _relay_frames(monitor, _FIRST)
+
+
+def _change_owner(bridge, reason: str, monkeypatch) -> None:
+    if reason == "connection_changed":
+        monkeypatch.setattr(bridge, "_shared_client", Mock(connected=True))
+    else:
+        monkeypatch.setattr(bridge.stream, "_session", Mock(active=True, stop=AsyncMock()))
 
 
 def _ring_event(bridge):

@@ -435,6 +435,9 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.stream.session_active:
             return NotSentReason.BUSY_VIDEO
 
+        if self._renewing:
+            return NotSentReason.BUSY_KEEPALIVE
+
         return NotSentReason.EXPIRED if self.hass.loop.time() >= press.deadline else None
 
     async def _execute(self, press: _Press) -> Outcome:
@@ -442,8 +445,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             async with asyncio.timeout_at(press.deadline):
                 await self._ctpp_lock.acquire()
         except TimeoutError:
-            reason = NotSentReason.BUSY_KEEPALIVE if self._renewing else NotSentReason.EXPIRED
-            return Outcome(Status.NOT_SENT, reason)
+            return Outcome(Status.NOT_SENT, self._blocked(press) or NotSentReason.EXPIRED)
 
         try:
             return await self._locked(press)
