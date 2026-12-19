@@ -29,6 +29,7 @@ from custom_components.comelit_intercom import (
     sensor,
 )
 from custom_components.comelit_intercom.icona import client as transport
+from custom_components.comelit_intercom.icona import vip_listener
 from custom_components.comelit_intercom.icona.exceptions import ProtocolError
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
@@ -168,10 +169,15 @@ async def test_renewals(bridge, monitor, monkeypatch) -> None:
 
     listener = bridge._listener
 
-    for _ in range(_CYCLES):
-        await _renew_locked(bridge)
+    clock = Mock()
+    monkeypatch.setattr(vip_listener, "time", clock)
 
-    bridge.hass.bus.async_fire.assert_called_once()
+    for cycle in range(_CYCLES):
+        clock.monotonic.return_value = cycle * coordinator._KEEPALIVE_INTERVAL
+        await _renew_locked(bridge)
+        assert bridge.hass.bus.async_fire.call_count == cycle + 1
+        assert bridge.hass.bus.async_fire.call_args.args[1]["event_type"] == "ring"
+
     assert bridge._listener is listener
     assert listener.running
     assert not _targets(monitor)
