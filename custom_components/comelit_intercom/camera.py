@@ -28,8 +28,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import CONF_ENABLE_AUDIO
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .events import address_matches
-from .fcm_push import signal_doorbell, signal_snapshot
+from .events import address_matches, signal_doorbell, signal_snapshot
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -118,11 +117,8 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
     @callback
     def _handle_ring(self, payload: dict[str, Any]) -> None:
         caller = payload.get("caller") or ""
-        if payload.get("source") == "cloud":
-            # Cloud fallback: the local connection is down, so there's no
-            # inbound call to snapshot from — use the on-demand outbound grab.
-            self.hass.async_create_task(self._refresh(force=True))
-        elif address_matches(caller, self._entrance):
+
+        if address_matches(caller, self._entrance):
             # Local ring: the coordinator runs the inbound preview and pushes a
             # fresh still. Arm the wait window so a notification's camera_proxy
             # fetch blocks for that still instead of returning a stale one.
@@ -165,17 +161,18 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
         await self._refresh()
         return self._image
 
-    async def _refresh(self, force: bool = False) -> None:
+    async def _refresh(self) -> None:
         if self._lock.locked():
             # A capture is already in progress; the caller gets the cached one.
             return
+
         async with self._lock:
             if (
-                not force
-                and self._image
+                self._image
                 and (time.monotonic() - self._image_ts) < _SNAPSHOT_TTL
             ):
                 return
+
             image = await self.coordinator.stream.async_get_image(self._entrance)
             if image:
                 self._image = image

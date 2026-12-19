@@ -213,15 +213,7 @@ class RtpReceiver:
 
         self._send_control()
         self._send_control()
-        if is_verbose_logging():
-            _LOGGER.debug(
-                "UDP socket ready: local port %d -> %s:%d (control=0x%04X, token=0x%04X)",
-                actual_port,
-                self._host,
-                self._port,
-                self._control_req_id,
-                self._udpm_token,
-            )
+
         return actual_port
 
     def start_keepalive(self) -> None:

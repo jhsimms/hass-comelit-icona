@@ -1,4 +1,4 @@
-"""Binary sensors for Comelit: connectivity and push status."""
+"""Binary sensors for Comelit: connectivity and ring status."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from homeassistant.helpers.event import async_call_later
 
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .fcm_push import signal_doorbell
+from .events import signal_doorbell
 
 # How long the "ringing" sensor stays on after a ring (no reliable call-end
 # is delivered on this firmware, so we auto-clear).

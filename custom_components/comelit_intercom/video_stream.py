@@ -22,12 +22,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from homeassistant.core import HomeAssistant
-
-from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.models import DeviceConfig
 from .icona.rtsp_server import LocalRtspServer
 from .icona.video_call import VideoCallSession
@@ -52,29 +48,16 @@ _SNAPSHOT_TIMEOUT = 8.0
 class ComelitStreamManager:
     """Owns one persistent RTSP server and a single on-demand ViP video call."""
 
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        host: str,
-        port: int,
-        token: str,
-        vip_provider: Callable[[], dict],
-        get_shared_client: Callable[[], SharedIconaClient | None],
-        coordinator: ComelitDataUpdateCoordinator,
-    ) -> None:
-        """Initialize the manager (does not connect until first use)."""
-        self.hass = hass
-        self._host = host
-        self._port = port
-        self._token = token
-        self._vip = vip_provider
-        # Returns the coordinator's single shared authenticated ICONA client
-        # (the CTPP owner) — video sessions reuse it and its CTPP channel.
-        self._get_shared_client = get_shared_client
+    def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
+        self.hass = coordinator.hass
         self._coordinator = coordinator
+        self._vip = lambda: coordinator.vip_config
+        self._get_shared_client = lambda: coordinator.shared_client
+
         self._server: LocalRtspServer | None = None
         self._session: VideoCallSession | None = None
         self._entrance: str | None = None
+
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
         self._last_use = 0.0

@@ -15,9 +15,6 @@ class ChannelType(IntEnum):
     INFO = 20
     CTPP = 16
     CSPB = 17
-    # PUSH uses the same wire type ID as UCFG (2). The device distinguishes
-    # channel purpose by the channel name string, not the type ID.
-    PUSH = 2
 
 
 class ViperMessageId(IntEnum):
@@ -26,9 +23,6 @@ class ViperMessageId(IntEnum):
     UAUT = 2
     UCFG = 3
     SERVER_INFO = 20
-    # PUSH uses the same wire message-id as UAUT (2) per the reverse-engineered
-    # protocol; the message type is differentiated by the "message" field.
-    PUSH = 2
 
 
 @dataclass

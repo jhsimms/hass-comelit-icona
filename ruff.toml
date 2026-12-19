@@ -10,7 +10,3 @@ select = ["E", "F", "I", "B", "UP"]
 ignore = [
   "E501",  # line length is handled by the formatter, not enforced here
 ]
-
-[lint.per-file-ignores]
-# Test/diagnostic helper services keep broad excepts intentionally.
-"custom_components/comelit_intercom/test_service.py" = ["BLE001"]

@@ -20,8 +20,7 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/simllll/hass-comelit-icona/issues",
   "requirements": [
-    "firebase-messaging>=0.4.0",
-    "av>=12.0.0"
+    "av==19.0.2"
   ],
   "version": "1.14.0"
 }

@@ -17,10 +17,6 @@ class ProtocolError(ComelitError):
     """Unexpected data in the wire protocol."""
 
 
-class TokenExtractionError(ComelitError):
-    """Failed to extract token from device backup."""
-
-
 class DoorOpenError(ComelitError):
     """Failed to open a door."""
 

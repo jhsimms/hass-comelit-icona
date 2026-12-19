@@ -40,13 +40,3 @@ class DeviceConfig:
     doors: list[Door] = field(default_factory=list)
     cameras: list[Camera] = field(default_factory=list)
     raw: dict | None = None
-
-
-@dataclass
-class PushEvent:
-    """A push notification event (e.g. doorbell ring)."""
-
-    event_type: str
-    apt_address: str = ""
-    timestamp: float = 0.0
-    raw: dict | None = None

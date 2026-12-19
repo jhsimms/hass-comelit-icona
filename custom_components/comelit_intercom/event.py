@@ -22,8 +22,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .events import address_matches
-from .fcm_push import signal_doorbell
+from .events import address_matches, signal_doorbell
 
 EVENT_TYPES = ["ring", "missed_call"]
 
@@ -34,61 +33,19 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up doorbell event entities."""
-    coordinator: ComelitDataUpdateCoordinator = entry.runtime_data
-    if getattr(coordinator, "events_manager", None) is None:
+    coordinator = entry.runtime_data
+
+    if coordinator.events_manager is None:
         return
 
-    vip = coordinator.vip_config or {}
-    apt = vip.get("apt-address", "")
-    books = vip.get("user-parameters", {})
+    created = _entrances(coordinator)
 
-    # Known entrance panels → one doorbell each, up front.
-    created: dict[str, ComelitDoorbellEvent] = {}
-    entities: list[ComelitDoorbellEvent] = []
-    for ent in books.get("entrance-address-book", []):
-        addr = ent.get("apt-address")
-        if not addr:
-            continue
-        key = f"entrance_{addr}"
-        entity = ComelitDoorbellEvent(
-            coordinator,
-            key=key,
-            name=ent.get("name") or "Entrance",
-            matcher=lambda c, a=addr: address_matches(c, a),
-        )
-        created[key] = entity
-        entities.append(entity)
-    if entities:
-        async_add_entities(entities)
+    if created:
+        async_add_entities(created.values())
 
-    @callback
-    def _on_ring(payload: dict[str, Any]) -> None:
-        """Create a doorbell entity the first time an unknown caller rings."""
-        if payload.get("source") == "cloud":
-            return  # cloud rings carry no caller — handled by existing entities
-        caller = payload.get("caller") or ""
-        if not caller or any(e.matches(caller) for e in created.values()):
-            return
-        # New caller. It's the floor/"Etagen" call if it's our own apartment
-        # address; otherwise an unlisted entrance/caller.
-        if apt and address_matches(caller, apt):
-            key, name = "floor", "Floor call"
-        else:
-            key, name = f"caller_{caller}", caller
-        if key in created:
-            return
-        entity = ComelitDoorbellEvent(
-            coordinator,
-            key=key,
-            name=name,
-            matcher=lambda c, x=caller: address_matches(c, x),
-            initial_payload=payload,
-        )
-        created[key] = entity
-        async_add_entities([entity])
-
+    listener = _new_caller(coordinator, created, async_add_entities)
     entry.async_on_unload(
-        async_dispatcher_connect(hass, signal_doorbell(entry.entry_id), _on_ring)
+        async_dispatcher_connect(hass, signal_doorbell(entry.entry_id), listener)
     )
 
 
@@ -137,9 +94,8 @@ class ComelitDoorbellEvent(ComelitEntity, EventEntity):
     def _handle_ring(self, payload: dict[str, Any]) -> None:
         """Trigger if the ring's caller matches this doorbell."""
         caller = payload.get("caller") or ""
-        # FCM (cloud) rings carry no caller — fire every doorbell so the ring
-        # isn't lost; local rings are routed to the matching doorbell.
-        if payload.get("source") == "cloud" or self._matcher(caller):
+
+        if self._matcher(caller):
             event_type = payload.get("event_type", "ring")
             if event_type not in EVENT_TYPES:
                 event_type = "ring"
@@ -151,3 +107,51 @@ class ComelitDoorbellEvent(ComelitEntity, EventEntity):
             }
             self._trigger_event(event_type, attrs)
             self.async_write_ha_state()
+
+
+def _entrances(coordinator: ComelitDataUpdateCoordinator) -> dict[str, ComelitDoorbellEvent]:
+    books = coordinator.vip_config.get("user-parameters", {})
+
+    return {
+        f"entrance_{address}": ComelitDoorbellEvent(
+            coordinator,
+            key=f"entrance_{address}",
+            name=item.get("name") or "Entrance",
+            matcher=lambda caller, addr=address: address_matches(caller, addr),
+        )
+        for item in books.get("entrance-address-book", [])
+        if (address := item.get("apt-address"))
+    }
+
+
+def _new_caller(
+    coordinator: ComelitDataUpdateCoordinator,
+    created: dict[str, ComelitDoorbellEvent],
+    add: AddEntitiesCallback,
+) -> Callable[[dict[str, Any]], None]:
+    @callback
+    def _on_ring(payload: dict[str, Any]) -> None:
+        caller = payload.get("caller")
+
+        if caller and not any(e.matches(caller) for e in created.values()):
+            _add_caller(coordinator, created, add, caller, payload)
+
+    return _on_ring
+
+
+def _add_caller(
+    coordinator: ComelitDataUpdateCoordinator, created: dict[str, ComelitDoorbellEvent],
+    add: AddEntitiesCallback, caller: str, payload: dict[str, Any],
+) -> None:
+    floor = address_matches(caller, coordinator.vip_config.get("apt-address"))
+    key = "floor" if floor else f"caller_{caller}"
+
+    if key in created:
+        return
+
+    created[key] = ComelitDoorbellEvent(
+        coordinator, key, "Floor call" if floor else caller,
+        lambda addr: address_matches(addr, caller), payload,
+    )
+
+    add([created[key]])

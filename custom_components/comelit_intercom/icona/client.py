@@ -44,10 +44,10 @@ class IconaBridgeClient:
         self._writer: asyncio.StreamWriter | None = None
         self._request_id = 8000 + int(asyncio.get_event_loop().time() * 10) % 1000
         self._sequence = 0
+
         self._channels: dict[str, Channel] = {}
         self._receive_task: asyncio.Task | None = None
         self._callbacks: dict[int, asyncio.Future] = {}
-        self._push_callback: Callable[[dict], None] | None = None
         self._connected = False
         self._disconnect_callback: Callable[[], None] | None = None
 
@@ -119,9 +119,9 @@ class IconaBridgeClient:
         """Send raw bytes to the device."""
         if not self._writer:
             raise ConnectionComelitError("Not connected")
-        if is_verbose_logging():
-            _LOGGER.debug(f"Writing {len(data)} bytes: {data.hex(' ')}")
+
         self._writer.write(data)
+
         try:
             await self._writer.drain()
         except (OSError, ConnectionError) as e:
@@ -130,11 +130,12 @@ class IconaBridgeClient:
     def write_media(self, data: bytes) -> bool:
         """Queue one media packet (e.g. 20 ms of talk-back audio) on the TCP socket.
 
-        Unlike _send() it neither drains nor hex-logs each packet: it is called
+        Unlike _send() it does not drain each packet: it is called
         50 times a second. Returns False when not connected.
         """
         if not self._writer or self._writer.is_closing():
             return False
+
         self._writer.write(data)
         return True
 
@@ -144,19 +145,8 @@ class IconaBridgeClient:
             raise ConnectionComelitError("Not connected")
         header = await self._reader.readexactly(HEADER_SIZE)
         body_length, request_id = decode_header(header)
-        if is_verbose_logging():
-            _LOGGER.debug(
-                "Read header: %s (body_length=%d, request_id=%d)",
-                header.hex(" "),
-                body_length,
-                request_id,
-            )
         body = await self._reader.readexactly(body_length) if body_length > 0 else b""
-        if is_verbose_logging():
-            if is_json_body(body):
-                _LOGGER.debug("Read JSON body (%d bytes): %s", len(body), body.decode("utf-8", errors="replace")[:500])
-            else:
-                _LOGGER.debug("Read binary body (%d bytes): %s", len(body), body.hex(" ")[:200])
+
         return request_id, body
 
     def set_disconnect_callback(self, callback: Callable[[], None]) -> None:
@@ -320,21 +310,6 @@ class IconaBridgeClient:
                         _LOGGER.debug("Queued binary on %s (%d bytes)", ch.name, len(body))
                 return
 
-        # Check for push notification or unsolicited message
-        if is_json_body(body):
-            try:
-                msg = decode_json_body(body)
-                if is_verbose_logging():
-                    _LOGGER.debug("Unsolicited JSON on channel %d: %s", request_id, msg)
-                if self._push_callback:
-                    self._push_callback(msg)
-            except Exception:
-                if is_verbose_logging():
-                    _LOGGER.debug("Failed to decode unsolicited body on channel %d", request_id)
-        else:
-            if is_verbose_logging():
-                _LOGGER.debug("Unsolicited binary on channel %d, %d bytes", request_id, len(body))
-
     def _next_request_id(self) -> int:
         """Return the next request ID for a channel open packet."""
         self._request_id += 1
@@ -415,38 +390,11 @@ class IconaBridgeClient:
             raise ProtocolError(f"Channel {channel.name} not open")
 
         async with channel.send_lock:
-            if is_verbose_logging():
-                _LOGGER.debug(
-                    "send_json on %s (server_channel_id=%d): %s",
-                    channel.name,
-                    channel.server_channel_id,
-                    msg,
-                )
-
-            loop = asyncio.get_running_loop()
-            future: asyncio.Future[bytes] = loop.create_future()
-            self._callbacks[channel.server_channel_id] = future
-
-            packet = encode_json_message(msg, channel.server_channel_id)
-            await self._send(packet)
-
-            try:
-                body = await asyncio.wait_for(future, timeout=READ_TIMEOUT)
-            except asyncio.CancelledError:
-                self._callbacks.pop(channel.server_channel_id, None)
-                raise
-            except TimeoutError:
-                _LOGGER.error(
-                    "Timeout on %s (server_channel_id=%d), pending_callbacks=%s",
-                    channel.name,
-                    channel.server_channel_id,
-                    list(self._callbacks.keys()),
-                )
-                self._callbacks.pop(channel.server_channel_id, None)
-                raise ProtocolError(f"Timeout waiting for response on {channel.name}")
+            body = await self._exchange_json(channel, msg)
 
         if is_json_body(body):
             return decode_json_body(body)
+
         raise ProtocolError(f"Expected JSON response on {channel.name}, got binary")
 
     async def send_binary(self, channel: Channel, data: bytes) -> None:
@@ -512,6 +460,15 @@ class IconaBridgeClient:
         ch = self._channels.get(name)
         return ch if ch is not None and ch.is_open else None
 
-    def set_push_callback(self, callback: Callable[[dict], None] | None) -> None:
-        """Set a callback for push notifications (unsolicited JSON messages)."""
-        self._push_callback = callback
+    async def _exchange_json(self, channel: Channel, msg: dict) -> bytes:
+        key = channel.server_channel_id
+        future = asyncio.get_running_loop().create_future()
+        self._callbacks[key] = future
+
+        try:
+            await self._send(encode_json_message(msg, key))
+            return await asyncio.wait_for(future, timeout=READ_TIMEOUT)
+        except TimeoutError as err:
+            raise ProtocolError(f"Timeout waiting for response on {channel.name}") from err
+        finally:
+            self._callbacks.pop(key, None)

@@ -31,7 +31,6 @@ class ViperChannelType(IntEnum):
     """Channel type IDs for JSON messages"""
 
     SERVER_INFO = 20
-    PUSH = 2
     UAUT = 2
     UCFG = 3
     CTPP = 7
@@ -46,7 +45,6 @@ class Channel:
     INFO = "INFO"
     CTPP = "CTPP"
     CSPB = "CSPB"
-    PUSH = "PUSH"
 
 
 @dataclass
@@ -56,6 +54,13 @@ class ChannelData:
     channel: str
     id: int
     sequence: int
+
+
+_WIRE_TYPES = {"UAUT": 7, "UCFG": 2, "INFO": 20, "CTPP": 16, "CSPB": 17}
+_OPEN_SEQUENCE = 2
+_RESPONSE_HEADER = struct.Struct("<2xHH2x")
+_CHANNEL_REPLY = struct.Struct("<HH")
+_OPEN_REPLY = struct.Struct("<HH4xH")
 
 
 class IconaBridgeClient:
@@ -93,50 +98,10 @@ class IconaBridgeClient:
 
         except TimeoutError as e:
             self.logger.error(f"Connection timeout to {self.host}:{self.port}")
+
             raise ConnectionError(
                 f"Connection timeout to {self.host}:{self.port}"
             ) from e
-        except OSError as e:
-            # Special handling for macOS "No route to host" error
-            if hasattr(e, "errno") and e.errno == 65:
-                self.logger.error(
-                    f"Cannot reach {self.host}:{self.port} - macOS errno 65 (No route to host)"
-                )
-                self.logger.error(
-                    "This is a known issue with Python 3.13 on macOS. The device may still be reachable."
-                )
-                # Try subprocess workaround if available
-                if await self._test_nc_connection():
-                    self.logger.warning(
-                        "Device is reachable via nc but not Python socket. This is a Python bug."
-                    )
-                    raise ConnectionError(
-                        "Python socket connection failed due to macOS bug. Device is reachable via other methods."
-                    ) from e
-                else:
-                    raise ConnectionError(
-                        f"Cannot reach {self.host}:{self.port}"
-                    ) from e
-            else:
-                self.logger.error(
-                    f"OS Error connecting to {self.host}:{self.port}: {e}"
-                )
-                raise
-        except Exception as e:
-            self.logger.error(f"Failed to connect to {self.host}:{self.port}: {e}")
-            raise
-
-    async def _test_nc_connection(self) -> bool:
-        """Test if device is reachable via nc (netcat)"""
-        try:
-            import subprocess
-
-            result = subprocess.run(
-                ["nc", "-z", "-w", "2", self.host, str(self.port)], capture_output=True
-            )
-            return result.returncode == 0
-        except Exception:
-            return False
 
     async def shutdown(self):
         """Close the connection"""
@@ -186,142 +151,58 @@ class IconaBridgeClient:
         channel: str | None = None,
         additional_data: str | None = None,
     ) -> bytes:
-        """Create a command packet (for opening/closing channels)"""
-        # Start with message type and sequence
         body = struct.pack("<HH", msg_type, seq)
 
-        # Add channel data if provided
         if channel:
-            # Channel type mapping discovered through protocol analysis
-            # These numeric IDs are what the device expects for each channel
-            # Note: The ViperChannelType enum values don't match these!
-            channel_type = {
-                "UAUT": 7,  # Authentication channel
-                "UCFG": 2,  # Configuration channel
-                "INFO": 20,  # Server info channel
-                "CTPP": 16,  # Control channel (door operations)
-                "CSPB": 17,  # Unknown purpose
-                "PUSH": 2,  # Push notifications
-            }.get(channel, 0)
+            body += struct.pack("<I4sxHx", _WIRE_TYPES[channel], channel.encode("ascii"), request_id)
 
-            body += struct.pack("<I", channel_type)  # Channel type as 4-byte int
-            body += (
-                channel.encode("ascii") + NULL
-            )  # Channel name as ASCII + null terminator
-            body += struct.pack(
-                "<H", request_id
-            )  # Request ID again (protocol requirement)
-            body += NULL  # Final null terminator
-
-        # Add additional data if provided
         if additional_data:
-            add_bytes = additional_data.encode("ascii")
-            body += struct.pack("<I", len(add_bytes) + 1)
-            body += add_bytes + NULL
+            extra = additional_data.encode("ascii") + NULL
+            body += struct.pack("<I", len(extra)) + extra
 
-        header = self._create_header(
-            len(body), 0
-        )  # Request ID is 0 for command packets
-        return header + body
+        return self._create_header(len(body)) + body
 
     async def _write_packet(self, packet: bytes):
-        """Write a packet to the socket"""
-        self.logger.debug(f"Writing {len(packet)} bytes: {packet.hex(' ')}")
         self.writer.write(packet)
         await self.writer.drain()
 
     async def _read_response(self) -> dict | None:
-        """Read and parse a response from the socket
-
-        The device sends different response types based on the request ID:
-        - request_id == 0: Binary protocol messages (channel operations)
-        - request_id > 0: JSON or binary data responses
-        """
-        # Read the 8-byte header first
         header = await self.reader.readexactly(HEADER_SIZE)
-        body_length = struct.unpack("<H", header[2:4])[0]
-        request_id = struct.unpack("<H", header[4:6])[0]
+        length, request_id = _RESPONSE_HEADER.unpack(header)
 
-        # Read body if present
-        if body_length > 0:
-            body = await self.reader.readexactly(body_length)
-            self.logger.debug(f"Read {len(body)} bytes: {body.hex(' ')}")
+        if not length:
+            return None
 
-            # Parse response based on request_id
-            if request_id == 0:
-                # Binary response - these are responses to channel operations
-                msg_type = struct.unpack("<H", body[0:2])[0]
-                sequence = struct.unpack("<H", body[2:4])[0]
+        body = await self.reader.readexactly(length)
 
-                if msg_type == MessageType.COMMAND:
-                    # Channel open response includes the channel ID assigned by the device
-                    # This ID is crucial - we must use it for all subsequent operations on this channel
-                    # Format: msg_type(2) + sequence(2) + value(4) + channel_id(2) + padding
-                    channel_id = None
-                    if len(body) >= 10:
-                        channel_id = struct.unpack("<H", body[8:10])[0]
+        if not request_id:
+            return _channel_reply(body)
 
-                    return {
-                        "type": "binary",
-                        "message_type": msg_type,
-                        "sequence": sequence,
-                        "channel_id": channel_id,  # This is the ID to use for this channel!
-                        "request_id": request_id,
-                    }
-                elif msg_type == MessageType.END:
-                    # Channel close acknowledgment
-                    return {
-                        "type": "binary",
-                        "message_type": msg_type,
-                        "sequence": sequence,
-                        "request_id": request_id,
-                    }
-            else:
-                # Non-zero request_id means this is a data response
-                # Check first byte to determine if it's JSON
-                if body[0] == 0x7B:  # '{' character indicates JSON
-                    json_data = json.loads(body.decode("utf-8"))
-                    return {"type": "json", "request_id": request_id, "data": json_data}
-                else:
-                    # Binary data response (e.g., from door operations)
-                    return {
-                        "type": "binary_data",
-                        "request_id": request_id,
-                        "data": body,
-                    }
+        if body.startswith(b"{"):
+            return {"type": "json", "data": json.loads(body)}
 
-        return None
+        return {"type": "binary_data", "data": body}
 
     async def _open_channel(
         self, channel: str, additional_data: str | None = None
     ) -> ChannelData:
-        """Open a communication channel"""
         if channel in self.open_channels:
             return self.open_channels[channel]
 
         self.request_id += 1
-        channel_data = ChannelData(channel=channel, id=self.request_id, sequence=1)
-
-        # Send COMMAND to open channel
-        packet = self._create_command_packet(
+        await self._write_packet(self._create_command_packet(
             self.request_id, 1, MessageType.COMMAND, channel, additional_data
-        )
-        await self._write_packet(packet)
+        ))
 
-        # Read response
         response = await self._read_response()
-        if response and response["type"] == "binary" and response["sequence"] == 2:
-            channel_data.sequence = response["sequence"]
-            # IMPORTANT: Use the channel ID from the response, not our request ID!
-            if "channel_id" in response and response["channel_id"]:
-                channel_data.id = response["channel_id"]
-                self.logger.debug(
-                    f"Channel {channel} opened with server ID {response['channel_id']} (our request ID was {self.request_id})"
-                )
-            self.open_channels[channel] = channel_data
-            return channel_data
-        else:
-            raise Exception(f"Failed to open channel {channel}")
+
+        if not response or response.get("sequence") != _OPEN_SEQUENCE:
+            raise ConnectionError(f"Failed to open channel {channel}")
+
+        opened = ChannelData(channel, response.get("channel_id") or self.request_id, _OPEN_SEQUENCE)
+        self.open_channels[channel] = opened
+
+        return opened
 
     async def _close_channel(self, channel_data: ChannelData) -> bool:
         """Close a communication channel"""
@@ -396,36 +277,6 @@ class IconaBridgeClient:
         await self._close_channel(channel)
         return None
 
-    async def activate_with_code(
-        self, cloud_activation_code: str, description: str = "Home Assistant"
-    ) -> str | None:
-        """Mint a dedicated user token from a cloud activation code.
-
-        Sends ``user-cloud-activation`` on the UAUT channel (the code is the
-        credential — no prior auth needed) and returns the minted user-token,
-        or None on failure. Create the user + code in the device web UI
-        (:8080/users.html → add user → generate activation code).
-        """
-        channel = await self._open_channel(Channel.UAUT)
-        msg = {
-            "message": "user-cloud-activation",
-            "cloud-activation-code": cloud_activation_code,
-            "description": description,
-            "message-type": "request",
-            "message-id": 42,
-        }
-        packet = self._create_json_packet(channel.id, msg)
-        await self._write_packet(packet)
-
-        response = await self._read_response()
-        token = None
-        if response and response["type"] == "json":
-            data = response["data"]
-            if data.get("response-code") == 200:
-                token = data.get("user-token")
-        await self._close_channel(channel)
-        return token
-
     async def get_server_info(self) -> dict | None:
         """Fetch server-info (model, firmware, serial, capabilities)."""
         channel = await self._open_channel(Channel.INFO)
@@ -443,43 +294,6 @@ class IconaBridgeClient:
             return response["data"]
         await self._close_channel(channel)
         return None
-
-    async def register_push_token(
-        self,
-        fcm_token: str,
-        apt_address: str,
-        apt_subaddress: int,
-        os_type: str = "android",
-        bundle_id: str = "com.comelit.bigapp",
-        profile_id: str = "3",
-    ) -> int:
-        """Enroll a push token with the device (push-info on the PUSH channel).
-
-        This tells the intercom where to deliver ring notifications via the
-        Comelit cloud (FCM/APNS). Returns the response-code (200 on success).
-        """
-        channel = await self._open_channel(Channel.PUSH)
-
-        push_data = {
-            "apt-address": apt_address,
-            "apt-subaddress": apt_subaddress,
-            "bundle-id": bundle_id,
-            "message": "push-info",
-            "message-id": 2,
-            "os-type": os_type,
-            "profile-id": profile_id,
-            "device-token": fcm_token,
-            "message-type": "request",
-        }
-        packet = self._create_json_packet(channel.id, push_data)
-        await self._write_packet(packet)
-
-        response = await self._read_response()
-        code = 500
-        if response and response["type"] == "json":
-            code = response["data"].get("response-code", 500)
-        await self._close_channel(channel)
-        return code
 
     async def list_doors(self) -> list[dict]:
         """List all available doors"""
@@ -903,3 +717,18 @@ async def open_door(host: str, token: str, door_name: str) -> bool:
 
     finally:
         await client.shutdown()
+
+
+def _channel_reply(body: bytes) -> dict | None:
+    if len(body) < _CHANNEL_REPLY.size:
+        return None
+
+    kind, sequence = _CHANNEL_REPLY.unpack_from(body)
+
+    if kind == MessageType.END:
+        return {"type": "binary", "sequence": sequence}
+
+    if kind == MessageType.COMMAND and len(body) >= _OPEN_REPLY.size:
+        return {"type": "binary", "sequence": sequence, "channel_id": _OPEN_REPLY.unpack_from(body)[-1]}
+
+    return None

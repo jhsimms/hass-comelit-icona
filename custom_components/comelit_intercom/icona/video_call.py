@@ -39,6 +39,10 @@ from .vip_listener import (
 
 _LOGGER = logging.getLogger(__name__)
 
+_TIMESTAMP_MASK = 0xFFFFFFFF
+_UDPM_REPLY = struct.Struct("<16xH")
+_HANGUP_ZERO = 0x1840
+
 VIDEO_RESPONSE_TIMEOUT = 5.0  # device can be slow to respond to CTPP signaling
 VIDEO_SESSION_TIMEOUT = 120.0
 VIDEO_READY_TIMEOUT = 6.0  # max wait for first media packet after signaling
@@ -229,338 +233,13 @@ class VideoCallSession:
         return call_counter
 
     async def start(self) -> RtpReceiver:
-        """Execute the full TCP signaling sequence and start UDP receiver.
-
-        The signaling flow matches the real Android app (from PCAP analysis):
-        1. Auth → open CTPP + CSPB → CTPP init → ACK device responses
-        2. Call init → open UDPM → START UDP CONTROL
-        3. Wait for call ACK → codec ack → codec exchange (with UDP running)
-        4. Open 2x RTPC → RTPC link → video config → device RTPC → start media
-        """
-        client = self._client
-
+        """Start an outbound call and release its channels if setup fails."""
         try:
-            apt_addr = self._config.apt_address
-            apt_sub = self._config.apt_subaddress
-            # our_addr = full address of the HA/app unit (apt_address + apt_subaddress)
-            # This appears as the FIRST address in all CTPP video messages (PCAP-verified).
-            our_addr = f"{apt_addr}{apt_sub}"
-            # entrance_addr = the entrance panel address from entrance-address-book.
-            # This appears as the SECOND address in call-phase messages (PCAP-verified).
-            # For init-phase ACKs, we use apt_addr (without sub) as second address.
-            entrance_addr = self._config.caller_address or our_addr
-            if not self._config.caller_address:
-                _LOGGER.warning(
-                    "entrance-address-book is empty — using our_addr as entrance_addr. "
-                    "Video call may fail if device requires a distinct entrance address."
-                )
-
-            # Step 1: Open CTPP + CSPB channels (PCAP shows both are needed).
-            # CRITICAL: Use ChannelType.UAUT (type=7) for ALL channels — the real
-            # Android app uses type=7 for everything. Using CTPP=16 may cause the
-            # device to handle video calls incorrectly.
-            #
-            # The coordinator opens and initialises CTPP at setup when notifications
-            # are enabled; this session reuses it directly. When notifications are
-            # disabled, no CTPP exists yet — open and init it here, and take
-            # ownership so _cleanup closes it when the session ends.
-            ctpp = client.get_channel("CTPP")
-            if ctpp is not None:
-                self._owns_ctpp = False
-                if is_verbose_logging():
-                    _LOGGER.debug(
-                        "Reusing coordinator CTPP channel (server_id=%d) — skipping ctpp_init (already registered)",
-                        ctpp.server_channel_id,
-                    )
-                if client.get_channel("CSPB") is None:
-                    await client.open_channel("CSPB", ChannelType.UAUT)
-                # Use a fresh timestamp; call phase needs a different session ID
-                # from the VIP init phase (bytes 2-3 of the CTPP timestamp).
-                init_ts = self._ts()
-            else:
-                self._owns_ctpp = True
-                ctpp = await client.open_channel("CTPP", ChannelType.UAUT, extra_data=our_addr)
-                await client.open_channel("CSPB", ChannelType.UAUT)
-                # Step 2: CTPP init + ACK pair (only needed on a fresh channel)
-                init_ts = self._ts()
-                await ctpp_init_sequence(
-                    client,
-                    ctpp,
-                    apt_addr,
-                    apt_sub,
-                    our_addr,
-                    init_ts,
-                    response_timeout=VIDEO_RESPONSE_TIMEOUT,
-                )
-
-            # PCAP shows phone proceeds directly to call init after sending ACKs.
-
-            # Register placeholder for device's RTPC channel early — the device
-            # opens its own RTPC DURING codec exchange (~4.8s after connect),
-            # before we even open our RTPC1/RTPC2 channels. Must be registered
-            # here so _dispatch captures it immediately. With the request_id==0
-            # filter in _dispatch, this placeholder will NOT steal RTPC1/RTPC2
-            # open responses (those go through the request_id!=0 path).
-            device_rtpc = client.register_placeholder_channel("RTPC_DEVICE")
-
-            # Step 3: Send call init — uses a new "session" timestamp
-            # (PCAP shows call phase uses different session from init phase)
-            # PCAP-verified: call_init uses (our_addr, entrance_addr).
-            #
-            # CRITICAL: The device uses bytes[2-3] of the CTPP body as a
-            # "session ID". Init and call phases MUST have different session IDs
-            # (different low 16 bits of the timestamp). Since both init_ts and
-            # call_ts are generated from int(time.time()) within the same second,
-            # they'll be identical. We add 1 to the low byte to force a different
-            # session ID while keeping the same counter starting point (high 16 bits).
-            call_ts = (init_ts + 1) & 0xFFFFFFFF
-            call_init = encode_call_init(our_addr, entrance_addr, call_ts)
-            await client.send_binary(ctpp, call_init)
-
-            # Step 4: Open UDPM immediately after call init (PCAP order)
-            udpm = await client.open_channel("UDPM", ChannelType.UAUT, trailing_byte=1)
-            udpm_token = 0x0000
-            if len(udpm.open_response_body) >= 18:
-                udpm_token = struct.unpack_from("<H", udpm.open_response_body, 16)[0]
-                if is_verbose_logging():
-                    _LOGGER.debug("UDPM token: 0x%04X", udpm_token)
-
-            # PCAP-verified: control_req_id = UDPM server_channel_id (device-assigned).
-            control_req_id = udpm.server_channel_id
-            receiver = RtpReceiver(
-                client.host,
-                client.port,
-                control_req_id=control_req_id,
-                media_req_id=0,  # set later after RTPC2 opens
-                udpm_token=udpm_token,
-            )
-            if self._is_6741w:
-                # 6741W: media runs over TCP, send talk-back over TCP too (#49)
-                receiver.set_tcp_audio_writer(client.write_media)
-            if not self._snapshot_only:
-                if self._rtsp_server and self._external_rtsp:
-                    # Reuse coordinator-owned persistent RTSP server
-                    self._rtsp_server.reset()
-                    rtsp_server = self._rtsp_server
-                else:
-                    # Standalone mode — create and own our own server
-                    rtsp_server = LocalRtspServer()
-                    await rtsp_server.start()
-                    self._rtsp_server = rtsp_server
-                receiver.attach_rtsp_queues(
-                    rtsp_server.nal_queue,
-                    rtsp_server.audio_queue,
-                    rtp_queue=rtsp_server.rtp_queue,
-                )
-
-            # Open UDP socket + send 2 discovery packets so the device knows
-            # our UDP port before video config. Start keepalive immediately so
-            # the device doesn't time out during the codec exchange / RTPC setup
-            # (which can take 10+ seconds). The PCAP shows keepalives sent
-            # throughout the entire session, not just after video starts.
-            await receiver.start_control()
-            receiver.start_keepalive()
-            self._rtp_receiver = receiver
-
-            # Step 5: Wait for device ACK of call init, then send codec msg
-            # CRITICAL: Each side maintains its OWN counter independently.
-            # PCAP shows client uses call_ts-based counter that increments
-            # by 0x10000 per message sent, while device has a completely
-            # different counter. We must NEVER adopt the device's counter.
-            call_counter = call_ts
-
-            resp1 = await client.read_response(ctpp, timeout=VIDEO_RESPONSE_TIMEOUT)
-            if resp1 and len(resp1) >= 6:
-                dev_counter = struct.unpack_from("<I", resp1, 2)[0]
-                if is_verbose_logging():
-                    _LOGGER.debug(
-                        "Call response: %d bytes, dev_counter=0x%08X, our_counter=0x%08X",
-                        len(resp1),
-                        dev_counter,
-                        call_counter,
-                    )
-
-            # Send codec msg with our own incremented counter.
-            # PCAP-verified: only +0x00010000 between call_init and codec
-            # (byte[4] increments by 1, byte[5] stays).
-            call_counter += _CTR_INCR_BYTE4
-            codec_ack = encode_call_ack(our_addr, entrance_addr, call_counter)
-            await client.send_binary(ctpp, codec_ack)
-
-            # Step 6: Handle codec exchange (shared helper).
-            call_counter = await self._run_codec_exchange(client, ctpp, our_addr, entrance_addr, call_counter)
-
-            # Step 7: Open 2 RTPC channels (PCAP shows phone opens both)
-            # RTPC1 is used for the link message, RTPC2 for video media
-            rtpc1 = await client.open_channel("RTPC", ChannelType.UAUT, trailing_byte=1)
-            rtpc2 = await client.open_channel(
-                "RTPC2",
-                ChannelType.UAUT,
-                trailing_byte=1,
-                wire_name="RTPC",
-            )
-            # PCAP-verified: media_req_id = RTPC2 server_channel_id (device-assigned).
-            # In PCAP: RTPC2 server_channel_id=0x606E (= UDPM server_channel_id + 2).
-            media_req_id = rtpc2.server_channel_id
-            # Incoming AUDIO RTP (G.711 PCMA, PT8) arrives on RTPC1's channel
-            # (media_req_id-1), multiplexed on the same UDP socket as video.
-            # Tell the receiver to accept it too (PCAP-verified).
-            receiver.set_audio_req_id(rtpc1.server_channel_id)
-            if is_verbose_logging():
-                _LOGGER.debug(
-                    "RTPC channels: rtpc1(audio)=0x%04X, rtpc2(media)=0x%04X",
-                    rtpc1.server_channel_id,
-                    media_req_id,
-                )
-
-            # Step 8: Send RTPC link (references RTPC1)
-            # PCAP shows RTPC link reuses the last counter (no increment).
-            # Must use server_channel_id (device-assigned), not local request_id.
-            rtpc_link = encode_rtpc_link(our_addr, entrance_addr, rtpc1.server_channel_id, call_counter)
-            await client.send_binary(ctpp, rtpc_link)
-            if is_verbose_logging():
-                _LOGGER.debug("Sent RTPC link, our_counter=0x%08X", call_counter)
-
-            # Step 8b: Send video config IMMEDIATELY after RTPC link — BEFORE waiting
-            # for device RTPC. PCAP shows the Android app sends VIDEO_CONFIG as message
-            # #17 while device opens its own RTPC at #18. If we wait for device RTPC
-            # first, the device doesn't enter the correct state for HANGUP/ZERO recovery.
-            # PCAP: call_counter +0x00010000 (byte[4] +1) for video config DATA message.
-            call_counter += _CTR_INCR_BYTE4
-            vid_config = encode_video_config(our_addr, entrance_addr, media_req_id, call_counter)
-            await client.send_binary(ctpp, vid_config)
-            if is_verbose_logging():
-                _LOGGER.debug("Sent video config (before device RTPC), our_counter=0x%08X", call_counter)
-
-            # Step 9: Now wait for device to open its own RTPC channel, then ACK
-            # its CTPP RTPC link message.
-            # PCAP sequence after phone's RTPC link + video config:
-            #   device CHAN_OPEN (RTPC) → auto-handled by dispatcher
-            #   device CTPP 0x1840/0x000A (device's RTPC link)
-            #   phone ACK 0x1800 → call_counter +0x01000000 (only byte[5] +1)
-            #   device ACK 0x1800
-
-            # Wait for device to open its own RTPC channel
-            try:
-                await asyncio.wait_for(device_rtpc.open_event.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
-                if is_verbose_logging():
-                    _LOGGER.debug("Device opened RTPC: 0x%04X", device_rtpc.server_channel_id)
-            except TimeoutError:
-                _LOGGER.warning("Device RTPC channel not received within timeout")
-                raise VideoCallError("Device RTPC channel not received")
-
-            # Read and ACK device's CTPP RTPC link (0x1840/0x000A)
-            call_counter = await self._ack_device_rtpc_link(client, ctpp, our_addr, entrance_addr, call_counter)
-
-            # Step 9b: Send initial HANGUP/ZERO (0x1840/0x0000) to signal "call accepted".
-            # PCAP (PCAPdroid_06_Mar_23_28_05): app sends this ~3s after video setup.
-            # Device ACKs with 0x1800/0x0000. This tells the device we're ready.
-            # The 30s lease timer runs from here; CALL_END arrives ~30s later.
-            # Session restart on CALL_END is handled in _ctpp_monitor_loop.
-            #
-            # 6741W (MSVF): skip it. A capture of the official app 7.5.2 against a
-            # 6741W never sends it, and after it the panel rejects the later
-            # peer/accept: no audio, and the call ends after 30 s (issue #49).
-            if not self._is_6741w:
-                call_counter += _CTR_INCR_BYTE4
-                hangup_zero = encode_call_response_ack(our_addr, entrance_addr, call_counter, prefix=0x1840)
-                await client.send_binary(ctpp, hangup_zero)
-                if is_verbose_logging():
-                    _LOGGER.debug("Sent initial HANGUP/ZERO (call accepted), counter=0x%08X", call_counter)
-
-            # Step 10: Set media req_id and start decoder immediately.
-            receiver.set_media_req_id(media_req_id)
-            await receiver.start_media()
-
-            # Step 10b: Start TCP video reader for RTPC2 BEFORE the CTPP
-            # monitor so no firmware variant that streams over TCP loses
-            # initial frames.  Start the CTPP monitor immediately after so
-            # any device 0x1840 keepalives arriving during the readiness
-            # wait are ACKed instead of lingering in the channel buffer.
-            self._call_counter = call_counter
-            self._tcp_task = asyncio.create_task(self._tcp_video_loop(client, rtpc2, receiver))
-            # Audio (G.711 PCMA, PT8) is multiplexed onto RTPC1 as its own TCP
-            # channel — 172-byte packets (12-byte RTP + 160-byte A-law frame).
-            # In UDP-media firmware audio shares the video socket and this loop
-            # simply sees no packets; on TCP-media firmware it is the only place
-            # the audio RTP is read.  receive_tcp_rtp PT-routes it to the audio
-            # queue, so the same loop handles both channels.
-            self._tcp_audio_task = asyncio.create_task(self._tcp_video_loop(client, rtpc1, receiver))
-            self._ctpp_task = asyncio.create_task(
-                self._ctpp_monitor_loop(
-                    client,
-                    ctpp,
-                    our_addr,
-                    entrance_addr,
-                    call_counter,
-                    rtpc1.server_channel_id,
-                    media_req_id,
-                )
-            )
-            self._active = True
-
-            # Step 10d: Readiness gate — wait until the first real NAL has
-            # been queued before reporting the session as ready.  Without
-            # this, `Video ready in 1.5s` logs before a single video packet
-            # has arrived and downstream clients see a silent stream.
-            got_media = await receiver.wait_for_first_video(VIDEO_READY_TIMEOUT)
-            if not got_media:
-                udp = receiver.udp_media_packet_count
-                tcp = receiver.tcp_media_packet_count
-                _LOGGER.warning(
-                    "No media received within %.1fs (udp=%d tcp=%d) — "
-                    "signaling succeeded but device is not sending RTP. "
-                    "Check NAT/firewall for UDP, or firmware may need TCP.",
-                    VIDEO_READY_TIMEOUT,
-                    udp,
-                    tcp,
-                )
-            elif is_verbose_logging():
-                _LOGGER.info(
-                    "Video flowing via %s transport",
-                    "TCP" if receiver.tcp_media_packet_count else "UDP",
-                )
-
-            # Step 10e: Answer sequence — only runs AFTER video is flowing
-            # so it cannot delay the first frame.  Fires 0x1840/0x0070 which
-            # the device needs to transition into the "call answered" state;
-            # audio RTPC follows at the next renewal cycle.
-            if got_media:
-                asyncio.create_task(
-                    self._run_answer_sequence(
-                        client,
-                        ctpp,
-                        our_addr,
-                        entrance_addr,
-                        apt_addr,
-                        call_counter,
-                        media_req_id,
-                    )
-                )
-
-            if is_verbose_logging():
-                _LOGGER.debug(
-                    "RTP receiver fully started: control=0x%04X, media=0x%04X, udpm_token=0x%04X",
-                    control_req_id,
-                    media_req_id,
-                    udpm_token,
-                )
-
-            # Step 11: Auto-timeout (skipped when stream handles lifecycle)
-            if self._auto_timeout:
-                self._timeout_task = asyncio.create_task(self._auto_timeout_loop())
-
-            if is_verbose_logging():
-                _LOGGER.info(
-                    "Video call session started: our_addr=%s entrance=%s",
-                    our_addr,
-                    entrance_addr,
-                )
-            return receiver
-
-        except Exception as e:
+            return await self._start_outbound()
+        except Exception as err:
             await self._cleanup()
-            raise VideoCallError(f"Failed to start video call: {e}") from e
+
+            raise VideoCallError(f"Failed to start video call: {err}") from err
 
     async def stop(self, reason: str = "user request") -> None:
         """Stop the video session and clean up."""
@@ -1343,3 +1022,141 @@ class VideoCallSession:
                 self._on_timeout()
         except asyncio.CancelledError:
             pass
+
+    async def _start_outbound(self) -> RtpReceiver:
+        local = f"{self._config.apt_address}{self._config.apt_subaddress}"
+        remote = self._config.caller_address or local
+        ctpp, timestamp = await self._outbound_channel(local)
+        # The device can open RTPC before our codec exchange finishes.
+        device = self._client.register_placeholder_channel("RTPC_DEVICE")
+        await self._client.send_binary(ctpp, encode_call_init(local, remote, timestamp))
+
+        receiver = await self._start_control()
+        counter = await self._negotiate(ctpp, local, remote, timestamp)
+        audio, video = await self._link_media(ctpp, local, remote, counter, receiver)
+        counter = await self._accept_link(device, ctpp, local, remote, counter)
+        await self._start_readers(ctpp, local, remote, counter, receiver, audio, video)
+        await self._wait_for_media(ctpp, local, remote, counter, receiver, video)
+
+        return receiver
+
+    async def _outbound_channel(self, local: str) -> tuple[Channel, int]:
+        client = self._client
+        channel = client.get_channel("CTPP")
+        self._owns_ctpp = channel is None
+
+        if channel is None:
+            channel = await client.open_channel("CTPP", ChannelType.UAUT, extra_data=local)
+            await client.open_channel("CSPB", ChannelType.UAUT)
+        elif client.get_channel("CSPB") is None:
+            await client.open_channel("CSPB", ChannelType.UAUT)
+
+        stamp = self._ts()
+
+        if self._owns_ctpp:
+            await self._init_outbound(channel, local, stamp)
+
+        # Init and call must differ in the low half of the timestamp.
+        return channel, (stamp + 1) & _TIMESTAMP_MASK
+
+    async def _init_outbound(self, channel: Channel, local: str, stamp: int) -> None:
+        await ctpp_init_sequence(
+            self._client, channel, self._config.apt_address, self._config.apt_subaddress,
+            local, stamp, response_timeout=VIDEO_RESPONSE_TIMEOUT,
+        )
+
+    async def _start_control(self) -> RtpReceiver:
+        channel = await self._client.open_channel("UDPM", ChannelType.UAUT, trailing_byte=1)
+        receiver = self._receiver_for(channel)
+
+        if self._is_6741w:
+            receiver.set_tcp_audio_writer(self._client.write_media)
+
+        if not self._snapshot_only:
+            await self._attach_output(receiver)
+
+        await receiver.start_control()
+        receiver.start_keepalive()
+        self._rtp_receiver = receiver
+
+        return receiver
+
+    def _receiver_for(self, channel: Channel) -> RtpReceiver:
+        reply = channel.open_response_body
+
+        return RtpReceiver(
+            self._client.host,
+            self._client.port,
+            control_req_id=channel.server_channel_id,
+            udpm_token=_UDPM_REPLY.unpack_from(reply)[0] if len(reply) >= _UDPM_REPLY.size else 0,
+        )
+
+    async def _attach_output(self, receiver: RtpReceiver) -> None:
+        if self._rtsp_server and self._external_rtsp:
+            self._rtsp_server.reset()
+        else:
+            server = LocalRtspServer()
+            await server.start()
+            self._rtsp_server = server
+
+        output = self._rtsp_server
+        receiver.attach_rtsp_queues(output.nal_queue, output.audio_queue, rtp_queue=output.rtp_queue)
+
+    async def _negotiate(self, channel: Channel, local: str, remote: str, stamp: int) -> int:
+        # The two endpoints advance their counters independently.
+        await self._client.read_response(channel, timeout=VIDEO_RESPONSE_TIMEOUT)
+
+        counter = stamp + _CTR_INCR_BYTE4
+        await self._client.send_binary(channel, encode_call_ack(local, remote, counter))
+
+        return await self._run_codec_exchange(self._client, channel, local, remote, counter)
+
+    async def _link_media(self, channel: Channel, local: str, remote: str, counter: int, receiver: RtpReceiver) -> tuple[Channel, Channel]:
+        client = self._client
+        audio = await client.open_channel("RTPC", ChannelType.UAUT, trailing_byte=1)
+        video = await client.open_channel("RTPC2", ChannelType.UAUT, trailing_byte=1, wire_name="RTPC")
+        receiver.set_audio_req_id(audio.server_channel_id)
+        await client.send_binary(channel, encode_rtpc_link(local, remote, audio.server_channel_id, counter))
+        # The panel expects video configuration before we wait for its RTPC link.
+        await client.send_binary(channel, encode_video_config(local, remote, video.server_channel_id, counter + _CTR_INCR_BYTE4))
+
+        return audio, video
+
+    async def _accept_link(self, device: Channel, channel: Channel, local: str, remote: str, counter: int) -> int:
+        try:
+            await asyncio.wait_for(device.open_event.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
+        except TimeoutError as err:
+            raise VideoCallError("Device RTPC channel not received") from err
+
+        stamp = await self._ack_device_rtpc_link(self._client, channel, local, remote, counter + _CTR_INCR_BYTE4)
+
+        # MSVF rejects the subsequent audio handshake after HANGUP/ZERO.
+        if self._is_6741w:
+            return stamp
+
+        accepted = stamp + _CTR_INCR_BYTE4
+        await self._client.send_binary(channel, encode_call_response_ack(local, remote, accepted, prefix=_HANGUP_ZERO))
+
+        return accepted
+
+    async def _start_readers(self, ctpp: Channel, local: str, remote: str, counter: int, receiver: RtpReceiver, audio: Channel, video: Channel) -> None:
+        receiver.set_media_req_id(video.server_channel_id)
+        await receiver.start_media()
+        self._call_counter = counter
+        self._tcp_task = asyncio.create_task(self._tcp_video_loop(self._client, video, receiver))
+        self._tcp_audio_task = asyncio.create_task(self._tcp_video_loop(self._client, audio, receiver))
+
+        monitor = self._ctpp_monitor_loop(self._client, ctpp, local, remote, counter, audio.server_channel_id, video.server_channel_id)
+        self._ctpp_task = asyncio.create_task(monitor)
+        self._active = True
+
+    async def _wait_for_media(self, ctpp: Channel, local: str, remote: str, counter: int, receiver: RtpReceiver, video: Channel) -> None:
+        if await receiver.wait_for_first_video(VIDEO_READY_TIMEOUT):
+            asyncio.create_task(self._run_answer_sequence(
+                self._client, ctpp, local, remote, self._config.apt_address, counter, video.server_channel_id,
+            ))
+        else:
+            _LOGGER.warning("No media received within %.1fs", VIDEO_READY_TIMEOUT)
+
+        if self._auto_timeout:
+            self._timeout_task = asyncio.create_task(self._auto_timeout_loop())

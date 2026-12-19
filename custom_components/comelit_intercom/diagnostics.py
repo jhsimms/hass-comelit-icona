@@ -1,49 +1,23 @@
-"""Diagnostics support for Comelit Intercom."""
-
-from __future__ import annotations
+"""Expose health and relay counts without exporting device or entry data."""
 
 from typing import Any
 
-from homeassistant.components.diagnostics import async_redact_data
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_FACE_RECOGNITION, CONF_PUSH_TOKEN, CONF_TOKEN
-from .coordinator import ComelitDataUpdateCoordinator
-
-TO_REDACT = {CONF_TOKEN, CONF_PUSH_TOKEN, "user-token", "device-token", "serial-code"}
+from . import ComelitConfigEntry
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: ConfigEntry
+    hass: HomeAssistant, entry: ComelitConfigEntry
 ) -> dict[str, Any]:
-    """Return diagnostics for a config entry."""
-    coordinator: ComelitDataUpdateCoordinator = entry.runtime_data
-    mgr = coordinator.events_manager
-    local = getattr(mgr, "_local", None) if mgr else None
-
+    """Report only local counters and status flags."""
+    coordinator = entry.runtime_data
     return {
-        "entry": {
-            "data": async_redact_data(dict(entry.data), TO_REDACT),
-            "options": async_redact_data(dict(entry.options), TO_REDACT),
-        },
-        "server_info": async_redact_data(coordinator.server_info, TO_REDACT),
-        "vip_config": async_redact_data(coordinator.vip_config, TO_REDACT),
-        "counts": {
-            "doors": len((coordinator.data or {}).get("doors", [])),
-            "actuators": len((coordinator.data or {}).get("actuators", [])),
-        },
         "last_update_success": coordinator.last_update_success,
-        "events": {
-            "enabled": mgr is not None,
-            "source": mgr.source if mgr else "none",
-            "local_state": getattr(local, "state", None) if local else None,
-            "local_failures": getattr(local, "consecutive_failures", None)
-            if local
-            else None,
-        },
-        "face_recognition": {
-            "enabled": entry.options.get(CONF_FACE_RECOGNITION, False),
-            "params": coordinator.face_params,
-        },
+        "events_enabled": coordinator.events_manager is not None,
+        "counts": _counts(coordinator.data or {}),
     }
+
+
+def _counts(data: dict[str, Any]) -> dict[str, int]:
+    return {key: len(data.get(key, ())) for key in ("doors", "actuators")}

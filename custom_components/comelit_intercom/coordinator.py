@@ -14,9 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import math
 import time
 from datetime import timedelta
 from typing import Any
@@ -31,47 +29,19 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .comelit_client import IconaBridgeClient
 from .const import (
     CONF_AUTO_ANSWER,
-    CONF_FACE_RECOGNITION,
     CONF_HOST,
-    CONF_PORT,
     CONF_TOKEN,
     DEFAULT_PORT,
     DOMAIN,
-    EVENT_FACE,
     UPDATE_INTERVAL,
 )
-from .events import address_matches
-from .fcm_push import signal_snapshot
-from .icona.channels import Channel, ChannelType
+from .events import address_matches, signal_snapshot
+from .icona.channels import ChannelType
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.ctpp import _VIP_ACK_TS_INCR, ctpp_init_sequence
-from .icona.exceptions import ComelitError
-from .icona.protocol import decode_json_body, is_json_body
 from .video_stream import ComelitStreamManager
 
 _LOGGER = logging.getLogger(__name__)
-
-# Face-recognition channel (FRCG). The official app opens it on every session
-# (after CTPP/CSPB); the monitor then pushes rcg-* JSON notifications on it when
-# a face is detected/recognised at a call. Wire type 7, like UAUT.
-_FRCG_CHANNEL = "FRCG"
-# server-info capability that advertises the channel (e.g. 6741W "MSVF").
-_FRCG_CAPABILITY = "face-recognition-channel"
-# How often the FRCG reader wakes up to notice a dead/replaced connection.
-_FRCG_POLL = 60.0
-# Max wait for the FRCG channel open (held under the CTPP lock) and for the
-# rcg-get-params reply.
-_FRCG_OPEN_TIMEOUT = 5.0
-_FRCG_REPLY_TIMEOUT = 5.0
-# Retries of the FRCG open on one connection when it fails: after 60 s, then
-# doubling (60, 120, 240, 480, 960 s, about 31 min in all), then once an hour.
-# Spaced out because a reply that arrives after the timeout still goes to
-# whatever open is pending then (the client matches open replies to the first
-# pending one). The next connection starts again at once: a reply to the old
-# socket can't reach it.
-_FRCG_RETRY_START = 60.0
-_FRCG_RETRIES = 5
-_FRCG_RETRY_SLOW = 3600.0
 
 # CTPP re-registration cadence. The panel silently expires our ring
 # registration if we don't periodically re-assert it — after which the socket
@@ -79,107 +49,33 @@ _FRCG_RETRY_SLOW = 3600.0
 # and, because it exchanges packets, doubles as the socket keepalive (well under
 # the client's 300s idle timeout, aligned with the panel's ~120s renewal cycle).
 _KEEPALIVE_INTERVAL = 120
+_KEEPALIVE_TIMEOUT = 20.0
+
+_GRANTED = 200
+_BACKOFF_FACTOR = 2
+
 # Reconnect backoff bounds — the panel can be unreachable/degraded for a while
 # (network blip, reboot); we keep retrying (5s → … → 60s cap) until it's back.
 _RECONNECT_BACKOFF_START = 5
 _RECONNECT_BACKOFF_MAX = 60
 
 
-def _frcg_retry_pause(tries: int) -> float:
-    """Pause before the next FRCG open after *tries* failed ones (>= 1)."""
-    if tries <= _FRCG_RETRIES:
-        return _FRCG_RETRY_START * 2 ** (tries - 1)
-    return _FRCG_RETRY_SLOW
-
-
-def _as_float(value: Any) -> float | None:
-    """FRCG numbers arrive as strings ("3.079382"): finite float, or None."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _as_bool(value: Any) -> bool:
-    """FRCG flags: JSON booleans, tolerating "true"/"false"/"1"/"0" strings."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1")
-    if isinstance(value, int | float):
-        return value == 1
-    return False
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    """FRCG sub-objects: a dict, a JSON-encoded dict, or nothing."""
-    if isinstance(value, str):
-        with contextlib.suppress(ValueError):
-            value = json.loads(value)
-    return value if isinstance(value, dict) else {}
-
-
 class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Class to manage fetching Comelit data."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        """Initialize."""
+        super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=timedelta(seconds=UPDATE_INTERVAL))
         self.entry = entry
         self.host = entry.data[CONF_HOST]
-        self.port = entry.data.get(CONF_PORT, DEFAULT_PORT)
+        self.port = DEFAULT_PORT
         self.token = entry.data[CONF_TOKEN]
         self.client = IconaBridgeClient(self.host, self.port)
+
         self.vip_config: dict[str, Any] = {}
         self.server_info: dict[str, Any] = {}
-        # Set by __init__.py when doorbell events are enabled.
         self.events_manager = None
-
-        # --- shared persistent ICONA connection (single CTPP owner) ---------
-        self._shared_client: SharedIconaClient | None = None
-        # Serialises CTPP negotiation: only one of {open, video-start} at a time.
-        self._ctpp_lock = asyncio.Lock()
-        # init_ts used in the last CTPP init on the shared connection — the VIP
-        # listener derives its outgoing ACK timestamps from this.
-        self._ctpp_init_ts: int = 0
-        self._reconnecting = False
-        # Proactive keepalive: the panel silently expires our CTPP ring
-        # registration if we don't periodically re-assert it. Before, the
-        # registration only got refreshed as a side effect of a full reconnect
-        # (the receive-loop's 300s idle timeout churned one every ~5 min). A
-        # benign server-info keepalive stopped that churn but ALSO stopped the
-        # implicit re-registration — the socket stayed up while rings silently
-        # stopped arriving. So the keepalive now re-runs the CTPP init handshake
-        # in place (no TCP churn), which both re-registers and keeps the socket
-        # from going idle-dead.
-        self._keepalive_task: asyncio.Task[None] | None = None
-        # Set on entry unload so the (now indefinite) reconnect loop stops.
-        self._shutdown = False
-        # Face recognition (FRCG, opt-in): reader task on the shared connection,
-        # the last parameters reported by the monitor (enable, threshold) and
-        # how many channel opens failed since the last success (for the log,
-        # see _frcg_open).
-        self._frcg_task: asyncio.Task[None] | None = None
-        self._frcg_open_failures = 0
-        self.face_params: dict[str, Any] = {}
-
-        # Live-video/snapshot manager reuses the shared connection's CTPP.
-        self.stream = ComelitStreamManager(
-            hass,
-            self.host,
-            self.port,
-            self.token,
-            lambda: self.vip_config,
-            get_shared_client=lambda: self._shared_client,
-            coordinator=self,
-        )
-
-        super().__init__(
-            hass,
-            _LOGGER,
-            name=DOMAIN,
-            update_interval=timedelta(seconds=UPDATE_INTERVAL),
-        )
+        self.stream = ComelitStreamManager(self)
+        self._init_connection()
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -201,50 +97,20 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch data from Comelit."""
         try:
             await self.client.connect()
 
-            # Authenticate
-            auth_code = await self.client.authenticate(self.token)
-            if auth_code != 200:
-                raise ConfigEntryAuthFailed(
-                    f"Authentication failed with code {auth_code}"
-                )
+            if await self.client.authenticate(self.token) != _GRANTED:
+                raise ConfigEntryAuthFailed("Authentication failed")
 
-            # Fetch device info once (model / firmware / serial).
-            if not self.server_info:
-                try:
-                    info = await self.client.get_server_info()
-                    if info:
-                        self.server_info = info
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("server-info fetch failed: %s", err)
+            await self._load_server_info()
 
-            # Get configuration
-            config = await self.client.get_config("all")
-            if not config or "vip" not in config:
-                raise UpdateFailed("Failed to get configuration from device")
-
-            self.vip_config = config["vip"]
-            user_params = self.vip_config.get("user-parameters", {})
-            doors = user_params.get("opendoor-address-book", [])
-            actuators = user_params.get("actuator-address-book", [])
-
-            return {
-                "doors": doors,
-                "actuators": actuators,
-                "vip": self.vip_config,
-            }
-
+            return await self._load_config()
         except ConfigEntryAuthFailed:
-            # Re-raise auth errors
             raise
         except Exception as err:
-            _LOGGER.error("Error communicating with Comelit device: %s", err)
-            raise UpdateFailed(f"Error communicating with device: {err}") from err
+            raise UpdateFailed("Failed to query monitor") from err
         finally:
-            # Always close the (config-only) connection after update
             await self.client.shutdown()
 
     # --- shared connection lifecycle ----------------------------------------
@@ -404,13 +270,10 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Keep the connection alive so it doesn't churn every idle cycle.
         self._start_keepalive()
 
-        # Face-recognition notifications (optional, never fatal): its own
-        # background task, so a monitor without FRCG can't delay or break rings.
-        self._start_frcg(client)
-
     async def _authenticate(self, client: SharedIconaClient) -> None:
         """Authenticate the shared client via an inline UAUT access request."""
         ua = await client.open_channel("UAUT", ChannelType.UAUT)
+
         resp = await client.send_json(
             ua,
             {
@@ -420,9 +283,10 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "message-id": 2,
             },
         )
-        if resp.get("response-code") != 200:
+
+        if resp.get("response-code") != _GRANTED:
             raise ConfigEntryAuthFailed(
-                f"Shared client auth failed (code {resp.get('response-code')})"
+                "Shared client authentication failed"
             )
 
     async def _open_ctpp_channels(self, client: SharedIconaClient) -> int:
@@ -460,205 +324,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._keepalive_task.cancel()
         self._keepalive_task = None
 
-    # --- face recognition (FRCG) ------------------------------------------
-
-    def _start_frcg(self, client: SharedIconaClient) -> None:
-        """(Re)start the face-recognition reader on the shared connection.
-
-        Opt-in, and skipped when server-info is known and does not advertise
-        the channel. Must never raise: it runs at the end of _connect_shared.
-        """
-        self._cancel_frcg()
-        if not self.entry.options.get(CONF_FACE_RECOGNITION, False):
-            return
-        caps = self.server_info.get("capabilities")
-        if isinstance(caps, list) and _FRCG_CAPABILITY not in caps:
-            _LOGGER.debug("No %s in server-info: FRCG not opened", _FRCG_CAPABILITY)
-            return
-        self._frcg_task = self.entry.async_create_background_task(
-            self.hass, self._frcg_run(client), "comelit-frcg"
-        )
-
-    def _cancel_frcg(self) -> None:
-        if self._frcg_task is not None and not self._frcg_task.done():
-            self._frcg_task.cancel()
-        self._frcg_task = None
-
-    async def _frcg_run(self, client: SharedIconaClient) -> None:
-        """Open FRCG, ask the monitor's parameters, then relay its notifications.
-
-        The channel lives on the shared connection (no second ICONA session and
-        no CTPP involvement): the client's receive loop already queues JSON for
-        an open channel, so this task only drains that queue.
-        """
-        channel = await self._frcg_open(client)
-        if channel is None:
-            return
-        if channel.server_channel_id == 0:
-            _LOGGER.debug("FRCG opened without a channel id: not listening")
-            return
-        try:
-            resp = await asyncio.wait_for(
-                client.send_json(
-                    channel,
-                    {
-                        "message": "rcg-get-params",
-                        "message-type": "request",
-                        "message-id": 121,
-                    },
-                ),
-                timeout=_FRCG_REPLY_TIMEOUT,
-            )
-            self._on_frcg_message(resp)
-        except asyncio.CancelledError:
-            raise
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug(
-                "FRCG: no usable reply to rcg-get-params: %s",
-                str(err) or type(err).__name__,
-            )
-        await self._frcg_read_loop(client, channel)
-
-    async def _frcg_open(self, client: SharedIconaClient) -> Channel | None:
-        """Open the FRCG channel, retrying on this connection while it lasts.
-
-        The client matches an open reply to the first pending open, so this one
-        must not overlap a video start's opens: take the CTPP lock, briefly. On
-        failure drop the half-open entry so it can't capture a later open's
-        reply. The monitor does not always answer (seen on a 6741W during
-        network blips, e.g. right after a reconnect): rather than leave face
-        events off until a reload, retry with spaced pauses (_frcg_retry_pause).
-        Returns None when the connection is gone or replaced (the next one
-        starts again at once) or on shutdown.
-        """
-        tries = 0
-        while True:
-            if tries:
-                await asyncio.sleep(_frcg_retry_pause(tries))
-            if (
-                self._shutdown
-                or not client.connected
-                or client is not self._shared_client
-            ):
-                return None
-            error: Exception | None = None
-            try:
-                async with self._ctpp_lock:
-                    channel = await asyncio.wait_for(
-                        client.open_channel(
-                            _FRCG_CHANNEL, ChannelType.UAUT, wire_name=_FRCG_CHANNEL
-                        ),
-                        timeout=_FRCG_OPEN_TIMEOUT,
-                    )
-            except asyncio.CancelledError:
-                client.remove_channel(_FRCG_CHANNEL)
-                raise
-            except Exception as err:  # noqa: BLE001
-                # The reply may have landed just as the wait ran out: keep it.
-                channel = client.get_channel(_FRCG_CHANNEL)
-                if channel is None:
-                    client.remove_channel(_FRCG_CHANNEL)
-                    error = err
-            if channel is not None:
-                if self._frcg_open_failures:
-                    _LOGGER.info(
-                        "Face recognition channel (FRCG) open after %d failed "
-                        "attempt(s)",
-                        self._frcg_open_failures,
-                    )
-                    self._frcg_open_failures = 0
-                return channel
-            if not client.connected or client is not self._shared_client:
-                # Lost with the connection: the next one opens it again.
-                return None
-            self._frcg_open_failures += 1
-            tries += 1
-            reason = (
-                f"no answer within {_FRCG_OPEN_TIMEOUT:.0f}s"
-                if isinstance(error, TimeoutError)
-                else str(error) or type(error).__name__
-            )
-            expected = isinstance(error, TimeoutError | ComelitError | OSError)
-            # Warn at the first failure of a run, when the retries slow down to
-            # hourly, and for any unexpected error; the rest at debug.
-            loud = (
-                self._frcg_open_failures == 1
-                or tries == _FRCG_RETRIES + 1
-                or not expected
-            )
-            (_LOGGER.warning if loud else _LOGGER.debug)(
-                "Face recognition channel (FRCG) did not open (%s); retrying in %.0fs",
-                reason,
-                _frcg_retry_pause(tries),
-                exc_info=error if not expected else None,
-            )
-
-    async def _frcg_read_loop(
-        self, client: SharedIconaClient, channel: Channel
-    ) -> None:
-        """Relay FRCG notifications until the connection drops or is replaced."""
-        while (
-            not self._shutdown
-            and client.connected
-            and client is self._shared_client
-        ):
-            body = await client.read_response(channel, timeout=_FRCG_POLL)
-            if not body:
-                continue
-            if not is_json_body(body):
-                _LOGGER.debug("FRCG: binary message ignored (%d bytes)", len(body))
-                continue
-            try:
-                self._on_frcg_message(decode_json_body(body))
-            except Exception:  # noqa: BLE001
-                # Never let one odd message stop the reader.
-                _LOGGER.debug("FRCG: message ignored", exc_info=True)
-
-    def _on_frcg_message(self, msg: Any) -> None:
-        """Handle one FRCG message: parameters, recognition, detected image."""
-        if not isinstance(msg, dict):
-            _LOGGER.debug("FRCG: non-object message ignored")
-            return
-        kind = msg.get("message")
-        if kind in ("rcg-params-result", "rcg-get-params"):
-            params = msg.get("parameters")
-            if isinstance(params, dict):
-                self.face_params = params
-                _LOGGER.info("Face recognition parameters: %s", params)
-            else:
-                _LOGGER.debug("FRCG %s: %s", kind, msg)
-            return
-        if kind == "rcg-detected-recognition":
-            data = _as_dict(msg.get("data"))
-            event = {
-                "type": "recognition",
-                "external_id": data.get("external-id"),
-                "recognized": _as_bool(data.get("recognized")),
-                "activated": _as_bool(data.get("activated")),
-                "similarity": _as_float(data.get("similarity")),
-                "confidence": _as_float(data.get("confidence")),
-                "session_id": data.get("session-id"),
-                # The image URL (a link to the face crop on Comelit's cloud) is
-                # deliberately not forwarded: events are stored by the recorder.
-                "has_image": bool(data.get("image-url")),
-            }
-            _LOGGER.debug("Face recognition: %s", event)
-            self.hass.bus.async_fire(EVENT_FACE, event)
-            return
-        if kind == "rcg-detected-image":
-            image = _as_dict(msg.get("image"))
-            event = {
-                "type": "image",
-                "external_id": image.get("external-id"),
-                "path": image.get("path"),
-                "changed": _as_bool(image.get("changed")),
-            }
-            _LOGGER.debug("Face detected: %s", event)
-            self.hass.bus.async_fire(EVENT_FACE, event)
-            return
-        # Unknown FRCG traffic: log it so the protocol can be documented.
-        _LOGGER.debug("FRCG message %s: %s", kind, msg)
-
     async def _keepalive_loop(self) -> None:
         """Re-assert the CTPP ring registration every _KEEPALIVE_INTERVAL.
 
@@ -680,12 +345,10 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             if self.stream.session_active:
                 continue
+
             try:
                 async with self._ctpp_lock:
-                    await asyncio.wait_for(self._reregister_ctpp(client), timeout=20.0)
-                _LOGGER.debug("Keepalive OK (CTPP re-registered)")
-            except asyncio.CancelledError:
-                raise
+                    await asyncio.wait_for(self._reregister_ctpp(client), timeout=_KEEPALIVE_TIMEOUT)
             except Exception:  # noqa: BLE001
                 _LOGGER.warning("Keepalive failed — forcing reconnect", exc_info=True)
                 self._on_shared_disconnect()
@@ -737,57 +400,22 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.hass.async_create_task(self._reconnect_shared())
 
     async def _reconnect_shared(self) -> None:
-        """Tear down and re-establish the shared connection + CTPP + listener."""
         if self._reconnecting:
             return
+
         self._reconnecting = True
         self._cancel_keepalive()
-        self._cancel_frcg()
+
         try:
-            # Stop the video session first — it holds a reference to the dead
-            # client and would otherwise hang waiting on the dead socket.
             with contextlib.suppress(Exception):
                 await self.stream.async_stop_for_reconnect()
-            # Detach the listener (leaves nothing on the dead client).
+
             if self.events_manager is not None:
                 with contextlib.suppress(Exception):
                     await self.events_manager.async_detach_local()
 
-            old = self._shared_client
-            self._shared_client = None
-            if old is not None:
-                with contextlib.suppress(Exception):
-                    await old.disconnect()
-
-            # Retry indefinitely with backoff. The panel can be unreachable or
-            # degraded (dropping connections) for a while — e.g. after a network
-            # blip or a reboot — and we must keep trying until it comes back
-            # instead of giving up and leaving a permanently dead connection
-            # (which silently loses rings until HA restarts). Stops only on
-            # entry unload (_shutdown).
-            backoff = _RECONNECT_BACKOFF_START
-            attempt = 0
-            while not self._shutdown:
-                attempt += 1
-                try:
-                    await self._connect_shared()
-                    _LOGGER.info("Shared connection re-established (after %d attempt(s))", attempt)
-                    return
-                except Exception as err:  # noqa: BLE001
-                    # Drop any half-open client from the failed attempt.
-                    partial = self._shared_client
-                    self._shared_client = None
-                    if partial is not None:
-                        with contextlib.suppress(Exception):
-                            await partial.disconnect()
-                    _LOGGER.warning(
-                        "Shared reconnect attempt %d failed (retry in %ds): %s",
-                        attempt,
-                        backoff,
-                        err,
-                    )
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, _RECONNECT_BACKOFF_MAX)
+            await self._drop_shared()
+            await self._retry_shared()
         finally:
             self._reconnecting = False
 
@@ -795,15 +423,12 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Disconnect the shared client (on unload)."""
         self._shutdown = True
         self._cancel_keepalive()
-        self._cancel_frcg()
+
         if self.events_manager is not None:
             with contextlib.suppress(Exception):
                 await self.events_manager.async_detach_local()
-        client = self._shared_client
-        self._shared_client = None
-        if client is not None:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+
+        await self._drop_shared()
 
     def _is_peer_door(self, door: dict) -> bool:
         """True if *door* uses the ``opendoor-action: peer`` (1456S/6741W TAP) path."""
@@ -930,3 +555,57 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
         finally:
             await actuator_client.shutdown()
+
+    def _init_connection(self) -> None:
+        self._shared_client: SharedIconaClient | None = None
+        self._ctpp_lock = asyncio.Lock()
+        self._ctpp_init_ts = 0
+        self._reconnecting = False
+        self._keepalive_task: asyncio.Task[None] | None = None
+        self._shutdown = False
+
+    async def _load_server_info(self) -> None:
+        if self.server_info:
+            return
+
+        try:
+            self.server_info = await self.client.get_server_info() or {}
+        except Exception:
+            _LOGGER.debug("Server information unavailable")
+
+    async def _load_config(self) -> dict[str, Any]:
+        config = await self.client.get_config()
+
+        if not config or "vip" not in config:
+            raise UpdateFailed("Missing monitor configuration")
+
+        self.vip_config = config["vip"]
+
+        books = self.vip_config.get("user-parameters", {})
+
+        return {
+            "doors": books.get("opendoor-address-book", []),
+            "actuators": books.get("actuator-address-book", []),
+            "vip": self.vip_config,
+        }
+
+    async def _drop_shared(self) -> None:
+        client, self._shared_client = self._shared_client, None
+
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+
+    async def _retry_shared(self) -> None:
+        backoff = _RECONNECT_BACKOFF_START
+
+        while not self._shutdown:
+            try:
+                await self._connect_shared()
+                return
+            except Exception:
+                await self._drop_shared()
+                _LOGGER.warning("Reconnecting in %ds", backoff)
+                await asyncio.sleep(backoff)
+
+                backoff = min(backoff * _BACKOFF_FACTOR, _RECONNECT_BACKOFF_MAX)

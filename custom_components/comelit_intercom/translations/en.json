@@ -1,0 +1,58 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Comelit Intercom",
+        "data": {
+          "host": "Host",
+          "token": "Application token"
+        },
+        "description": "Enter the 32-character hexadecimal token of a dedicated app user already paired with this monitor."
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Comelit Intercom",
+        "description": "Enter the 32-character hexadecimal token of a dedicated app user already paired with this monitor.",
+        "data": {
+          "token": "Application token"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Comelit Intercom",
+        "description": "Enter the 32-character hexadecimal token of a dedicated app user already paired with this monitor.",
+        "data": {
+          "host": "Host",
+          "token": "Application token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the device",
+      "invalid_auth": "Invalid authentication token",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "Device is already configured",
+      "reauth_successful": "Re-authentication was successful",
+      "reconfigure_successful": "Reconfiguration was successful"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Comelit Intercom options",
+        "data": {
+          "enable_notifications": "Local doorbell events",
+          "enable_audio": "Entrance audio (two-way call audio)",
+          "auto_answer": "Auto-answer doorbell (experimental two-way)",
+          "verbose_logging": "Verbose debug logging"
+        },
+        "data_description": {
+          "enable_notifications": "Listen for calls on the local monitor connection.",
+          "enable_audio": "Carry the entrance's G.711 audio in the camera stream (audible via the unmute control in the WebRTC view). Turn off if the audio track disturbs the HLS/video playback. Takes effect on the next stream reconnect.",
+          "auto_answer": "Experimental: when the doorbell rings, automatically answer the incoming call (inbound two-way audio). May be unstable and, on shared/multi-unit entries, can affect other units. Leave off unless testing. Takes effect on reload.",
+          "verbose_logging": "Log detailed protocol/video/audio internals (for bug reports). Also enable debug logging on the integration to capture everything."
+        }
+      }
+    }
+  }
+}

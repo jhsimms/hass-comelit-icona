@@ -19,8 +19,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .coordinator import ComelitDataUpdateCoordinator
-from .events import SOURCE_NONE, signal_source
-from .fcm_push import signal_doorbell
+from .events import SOURCE_NONE, signal_doorbell, signal_source
 
 
 async def async_setup_entry(
@@ -131,12 +130,12 @@ class ComelitRingCountSensor(RestoreSensor):
 
 
 class ComelitEventsSourceSensor(SensorEntity):
-    """Active doorbell-events source: local, cloud, or none."""
+    """Active doorbell-events source: local or none."""
 
     _attr_has_entity_name = True
     _attr_name = "Events source"
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["local", "cloud", "none"]
+    _attr_options = ["local", "none"]
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:transit-connection-variant"
 
