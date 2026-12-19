@@ -7,7 +7,7 @@ import contextlib
 import logging
 import socket
 import struct
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from .channels import Channel, ChannelType
 from .const import initial_request_id, is_verbose_logging
@@ -377,10 +377,16 @@ class IconaBridgeClient:
 
     async def send_binary(self, channel: Channel, data: bytes) -> None:
         """Send a binary payload on a channel (used for door open commands)."""
-        if not channel.is_open or channel.server_channel_id == 0:
-            raise ProtocolError(f"Channel {channel.name} not open")
-        packet = encode_header(len(data), channel.server_channel_id) + data
-        await self._send(packet)
+        await self.write_binary(channel, data)
+
+    def write_binary(self, channel: Channel, data: bytes) -> Awaitable[None]:
+        """Separate enqueue from drain so a failed drain still counts as a write."""
+        if self._writer is None or not channel.is_open or not channel.server_channel_id:
+            raise ProtocolError("Channel closed")
+
+        self._writer.write(encode_header(len(data), channel.server_channel_id) + data)
+
+        return self._writer.drain()
 
     async def read_response(self, channel: Channel, timeout: float = READ_TIMEOUT) -> bytes | None:
         """Wait for a response on a specific channel. Returns None on timeout.

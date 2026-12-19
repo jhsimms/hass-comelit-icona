@@ -22,8 +22,8 @@ kind, address and index. Labels can repeat. Check the mapping on the monitor
 before using a button in an automation. A pulse requires a door with an
 unambiguous `peer` action. Other doors and actuators report an error.
 
-A normal return from `button.press` means Home Assistant submitted all six
-frames. **The gate position remains unknown.** A partial write raises an
+A normal return from `button.press` means Home Assistant submitted all five
+relay frames. **The gate position remains unknown.** A partial write raises an
 error even if the gate moved. Check the gate before another press. Avoid
 automatic retries.
 
@@ -37,7 +37,8 @@ Find **Last gate command** under Diagnostics. The sensor shows the most
 recent result since setup. Its states are `submitted`, `partial`, `not_sent` and `rejected`.
 The integration reserves `acknowledged` for a verified reply. Attributes
 include `reason`, a UTC `timestamp`, `frames_written` and `frames_total`.
-The count includes registration and advances after each completed drain.
+The count excludes registration. Each relay write counts even if the
+following drain fails.
 A duplicate raises a service error with reason `duplicate_suppressed`.
 
 ## Doorbell events

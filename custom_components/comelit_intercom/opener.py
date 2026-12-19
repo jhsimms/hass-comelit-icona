@@ -96,7 +96,7 @@ class Command:
 
 @dataclass(frozen=True)
 class Outcome:
-    """Count completed drains until captures establish a delivery receipt."""
+    """Count relay writes because a failed drain can leave a pulse in flight."""
 
     status: Status
     reason: NotSentReason | Rejection | None = None
@@ -139,7 +139,7 @@ def decide(pressed: float, previous: float | None, command: Command | Outcome) -
 
 def delivery(written: int, total: int, reason: NotSentReason | None = None) -> Outcome:
     """Only a complete sequence lets an automation continue normally."""
-    if written == total:
+    if reason is None and written == total:
         return Outcome(Status.SUBMITTED, frames_written=written, frames_total=total)
 
     return Outcome(Status.PARTIAL if written else Status.NOT_SENT, reason, written, total)

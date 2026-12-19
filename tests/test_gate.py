@@ -35,8 +35,8 @@ _STAMP = slice(2, 6)
 _DISTINCT_STAMPS = 10
 _FIRST = "SB100001"
 _SECOND = "SB100002"
-_TAP_COUNT = 6
-_DRAINED_BEFORE_RESET = 4
+_TAP_COUNT = 5
+_WRITTEN_BEFORE_RESET = 4
 _PREVIOUS = -2
 _TARGET = bytes.fromhex("000d 002d")
 _FLAGS = slice(6, 10)
@@ -169,13 +169,36 @@ async def test_changed_address_book(bridge, monitor) -> None:
     assert original.available
 
 
+async def test_registration_failure(bridge, monitor, monkeypatch) -> None:
+    """A registration timeout cannot have pulsed the relay."""
+    monkeypatch.setattr(coordinator, "_COMMAND_SECONDS", _DEADLINE)
+    assert await _press(await _entity(bridge, _FIRST)) == "expired"
+    assert bridge.last_outcome.status == "not_sent"
+    assert bridge.last_outcome.frames_written == 0
+    assert not _relay_frames(monitor, _FIRST)
+
+
+@pytest.mark.parametrize("reason", ["book_changed", "connection_changed", "busy_video"])
+@pytest.mark.parametrize("started", [False, True])
+async def test_relay_boundary(bridge, monitor, monkeypatch, reason: str, started: bool) -> None:
+    """A poll or ownership change must not truncate a pulse already in flight."""
+    opener = await _entity(bridge, _FIRST)
+
+    with monkeypatch.context() as change:
+        _switch_during_drain(bridge, monitor, change, reason, started)
+        assert await _press(opener) == ("submitted" if started else reason)
+
+    assert len(_relay_frames(monitor, _FIRST)) == (_TAP_COUNT if started else 0)
+    assert bridge.last_outcome.frames_written == (_TAP_COUNT if started else 0)
+
+
 async def test_reset(bridge, monitor) -> None:
     """A reset after the relay request leaves the physical outcome unknown."""
     connections = monitor.connections
     monitor.writer.drain.side_effect = lambda: _reset_after_request(monitor)
 
     assert await _press(await _entity(bridge, _FIRST)) == "partial_write"
-    assert bridge.last_outcome.frames_written == _DRAINED_BEFORE_RESET
+    assert bridge.last_outcome.frames_written == _WRITTEN_BEFORE_RESET
     assert bridge.last_outcome.frames_total == _TAP_COUNT
     assert [body[_OP] for body in _relay_frames(monitor, _FIRST)] == _INTERRUPTED_OPS
     assert _targets(monitor) == [_FIRST]
@@ -461,6 +484,21 @@ async def _probe_camera(bridge, monkeypatch, probe: str) -> None:
     entities = []
     await camera.async_setup_entry(bridge.hass, bridge.entry, entities.extend)
     await getattr(entities[0], probe)()
+
+
+def _switch_during_drain(bridge, monitor, change, reason, started):
+    def _switch():
+        if bool(_relay_frames(monitor, _FIRST)) != started:
+            return
+
+        if reason == "book_changed":
+            change.setattr(bridge, "vip_config", {})
+        elif reason == "connection_changed":
+            change.setattr(bridge, "_gate_channel", Mock())
+        else:
+            _change_owner(bridge, reason, change)
+
+    monitor.writer.drain.side_effect = _switch
 
 
 def _change_owner(bridge, reason: str, monkeypatch) -> None:

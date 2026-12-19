@@ -74,7 +74,7 @@
   },
   "exceptions": {
     "partial_write": {
-      "message": "Only {written} of {total} frames completed. The gate may have moved. Check the gate before pressing again."
+      "message": "Transfer interrupted after writing {written} of {total} relay frames. The gate may have moved. Check the gate before pressing again."
     },
     "invalid_mapping": {
       "message": "The relay mapping is missing or ambiguous. Check the address book."
@@ -101,10 +101,10 @@
       "message": "The monitor was still renewing its registration when the gate request expired."
     },
     "transport_error": {
-      "message": "The monitor connection failed during registration. No pulse was requested."
+      "message": "The connection failed before the first relay write."
     },
     "book_changed": {
-      "message": "The address book changed during registration. The gate request was dropped."
+      "message": "The address book changed before the first relay write. The request was dropped."
     }
   }
 }

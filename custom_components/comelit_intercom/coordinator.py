@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -53,7 +54,6 @@ class _Press:
 
 
 _LOGGER = logging.getLogger(__name__)
-_REGISTRATION_FRAMES = 1
 _COMMAND_SECONDS = 2.0
 _POLL_SECONDS = 20.0
 _TAP_SETTLE_SECONDS = 0.20
@@ -465,42 +465,44 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return await self._transmit(press, command)
 
     async def _transmit(self, press: _Press, command: Command) -> Outcome:
-        frames = (command.registration, *command.frames)
-        written = 0
+        written, total = 0, len(command.frames)
 
         try:
             async with asyncio.timeout_at(press.deadline):
-                book = self.vip_config
+                if reason := await self._register_press(press, command.registration):
+                    return delivery(0, total, reason)
 
-                for frame in frames:
-                    if reason := await self._write(press, frame, written, book):
-                        return delivery(written, len(frames), reason)
-
+                for frame in command.frames:
+                    drain = self._write_relay(press, frame, written)
                     written += 1
+                    await drain
         except TimeoutError:
-            return delivery(written, len(frames), NotSentReason.EXPIRED)
+            return delivery(written, total, NotSentReason.EXPIRED)
         except (OSError, ComelitError, RuntimeError):
-            return delivery(written, len(frames), NotSentReason.TRANSPORT)
+            return delivery(written, total, NotSentReason.TRANSPORT)
 
-        return delivery(written, len(frames))
+        return delivery(written, total)
 
-    async def _write(self, press: _Press, frame: bytes, written: int, book: dict) -> NotSentReason | None:
-        if written == _REGISTRATION_FRAMES:
-            await asyncio.sleep(_TAP_SETTLE_SECONDS)
-
-        if reason := self._blocked(press):
-            return reason
+    async def _register_press(self, press: _Press, registration: bytes) -> NotSentReason | None:
+        book = self.vip_config
+        await press.client.send_binary(press.channel, registration)
+        await asyncio.sleep(_TAP_SETTLE_SECONDS)
 
         if book is not self.vip_config:
             return NotSentReason.BOOK_CHANGED
 
-        if written == _REGISTRATION_FRAMES:
-            # Even a failed drain can leave a pulse in flight.
+        return self._blocked(press)
+
+    def _write_relay(self, press: _Press, frame: bytes, written: int) -> Awaitable[None]:
+        if self.hass.loop.time() >= press.deadline:
+            raise TimeoutError
+
+        drain = press.client.write_binary(press.channel, frame)
+
+        if not written:
             self._last_attempt[press.target] = self.hass.loop.time()
 
-        await press.client.send_binary(press.channel, frame)
-
-        return None
+        return drain
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:

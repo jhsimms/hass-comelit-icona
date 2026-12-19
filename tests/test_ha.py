@@ -93,7 +93,7 @@ async def test_partial_message(hass, monitor) -> None:
 
     monitor.writer.drain.side_effect = _fail_relay
 
-    with pytest.raises(HomeAssistantError, match="Only 1 of 6 frames completed"):
+    with pytest.raises(HomeAssistantError, match="1 of 5 relay frames"):
         await hass.services.async_call("button", "press", {"entity_id": gate}, blocking=True)
 
 
