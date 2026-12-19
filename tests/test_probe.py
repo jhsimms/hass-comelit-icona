@@ -18,6 +18,8 @@ print(" ".join(sys.modules))
 """
 
 _FORBIDDEN = {"opener", "tap_door", "coordinator", "button", "video_call"}
+_SERIAL = "deadbeef" * 4
+_MAC = "00:25:29:ab:cd:ef"
 _SECRET = "private-probe-value"
 _INIT = bytes.fromhex("c018")
 _REGISTER = bytes.fromhex("00110040")
@@ -98,6 +100,24 @@ def test_caller_redaction(probe) -> None:
     line = probe._frame_line("CTPP", _RING.replace(b"SB100001", TOKEN.encode()))
     assert "caller=unknown" in line and "ababab" not in line
     assert "caller=" not in probe._frame_line("CTPP", _UNKNOWN)
+
+
+@pytest.mark.parametrize(("info", "source"), [
+    ({"serial-code": _SERIAL, "mac-address": _MAC, "mac": _MAC}, "serial"),
+    ({"serial-code": "unknown", "mac-address": _MAC, "mac": _MAC}, "mac-address"),
+    ({"mac-address": "000000000000", "mac": _MAC}, "mac"),
+    ({"serial-code": "0000", "mac": "invalid", "model": "MSVF"}, "none"),
+])
+def test_identity(probe, info, source, capsys) -> None:
+    """Redaction can hide the usable serial even when a MAC also exists."""
+    probe._server_info({**info, TOKEN: TOKEN}, TOKEN)
+
+    out = capsys.readouterr().out
+    assert f"identity source = {source} " in out
+
+    summary = out.splitlines()[-1]
+    assert set(json.loads(summary.split("server-info keys = ")[1])) == {*info, "[redacted]"}
+    assert _SERIAL not in out and TOKEN not in out and _MAC not in summary
 
 
 async def test_probe_traffic(probe, monitor, monkeypatch, capsys) -> None:

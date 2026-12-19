@@ -22,6 +22,7 @@ from icona.address_book import BookRow, inspect_book, registration_config
 from icona.client import IconaBridgeClient
 from icona.ctpp import RENEWAL_INTERVAL, open_control, stamps
 from icona.exceptions import ComelitError
+from icona.identity import monitor_id
 from icona.protocol import is_json_body
 from icona.vip_listener import (
     ACTION_IN_ALERTING,
@@ -37,6 +38,7 @@ _DEFAULT_MINUTES = 10
 _SECONDS_PER_MINUTE = 60
 _ACCESS_GRANTED = 200
 _TOKEN = re.compile(r"[0-9a-fA-F]{32}")
+_IDENTITY_KEYS = (("serial-code", "serial"), ("mac-address", "mac-address"), ("mac", "mac"))
 _REDACTED = "[redacted]"
 _SENSITIVE = re.compile(r"token|pass|secret|key|auth|credential|session|cookie|pin|pwd|signature|activation.code|psk|bearer", re.I)
 _OPAQUE = re.compile(r"[0-9a-f]{24,}|[A-Za-z0-9+/=_-]{32,}|bearer\s|://[^/ ]+@|-----BEGIN", re.I)
@@ -175,11 +177,22 @@ def _server_info(info: dict, token: str) -> None:
     safe = json.dumps(_redact(info), sort_keys=True)
     _print("server-info " + re.sub(token, _REDACTED, safe, flags=re.I))
 
+    keys = re.sub(token, _REDACTED, json.dumps(sorted(info)), flags=re.I)
+    _print(f"identity source = {_identity_source(info)} server-info keys = {keys}")
+
+
+def _identity_source(info: dict) -> str:
+    for key, label in _IDENTITY_KEYS:
+        if monitor_id({key: info.get(key)}):
+            return label
+
+    return "none"
+
 
 def _redact(value: object) -> object:
     if isinstance(value, dict):
         return {
-            key: _REDACTED if _SENSITIVE.search(key) else _redact(item)
+            key: _REDACTED if key == "serial-code" or _SENSITIVE.search(key) else _redact(item)
             for key, item in value.items()
         }
 
