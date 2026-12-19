@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import struct
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,11 @@ _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _RING = bytes.fromhex("c018 04030201 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
 _ALERT = bytes.fromhex("6018 04030201 0001 ffffffff") + b"B100001\0SB0000011\0"
 _MISSED = bytes.fromhex("4018 04030201 0000 ffffffff") + b"B100001\0SB0000011\0"
+_CYCLES = 64
+_REBOOT = bytes.fromhex("ef01 0300 02000000")
+_LE_ID = struct.Struct("<Hxx")
+_BAD_ACK = bytes.fromhex("0018 12345678 0000")
+_RENEW = bytes.fromhex("6018 04030201 0010")
 _FROZEN_TIME = 0xFFFFFFFE
 _STAMP = slice(2, 6)
 _DISTINCT_STAMPS = 10
@@ -80,7 +86,7 @@ async def test_camera_probe(bridge, monitor, monkeypatch, probe: str) -> None:
 async def test_call_tag(bridge, tag, caller) -> None:
     """Call length can vary while the origin tag stays stable."""
     frame = _RING.replace(b"PP", tag).replace(bytes.fromhex("0028"), bytes.fromhex("0029"))
-    await bridge.events_manager._local._process_message(frame)
+    await bridge._listener._process_message(frame)
     bridge.hass.bus.async_fire.assert_called_once()
     assert bridge.hass.bus.async_fire.call_args.args[1]["caller"] == caller
 
@@ -89,7 +95,7 @@ async def test_unknown_call_tag(bridge, caplog) -> None:
     """Unknown variants need diagnostics without leaking their payload."""
     frame = _RING.replace(b"PP", b"XX") + TOKEN.encode()
     caplog.clear()
-    await bridge.events_manager._local._process_message(frame)
+    await bridge._listener._process_message(frame)
     assert caplog.messages == [f"Unrecognized opcode 0x18C0 length {len(frame)}"]
     assert caplog.records[0].levelno == logging.WARNING
     bridge.hass.bus.async_fire.assert_not_called()
@@ -110,7 +116,7 @@ async def test_missed(bridge, factory, monkeypatch) -> None:
 
 async def test_floor(bridge) -> None:
     """The panel address alone would misroute a floor alert to the entrance."""
-    listener = bridge.events_manager._local
+    listener = bridge._listener
     await listener._process_message(_RING.replace(b"PP", b"FF"))
     await listener._process_message(_ALERT)
     await listener._process_message(_MISSED)
@@ -123,10 +129,85 @@ async def test_floor(bridge) -> None:
 
 async def test_replay(bridge) -> None:
     """Retransmission after a reconnect must not notify the owner twice."""
-    await bridge.events_manager._local._process_message(_RING)
+    await bridge._listener._process_message(_RING)
     await bridge._reconnect_shared()
-    await bridge.events_manager._local._process_message(_RING)
+    await bridge._listener._process_message(_RING)
     bridge.hass.bus.async_fire.assert_called_once()
+
+
+async def test_renewals(bridge, monitor, monkeypatch) -> None:
+    """Ring frames can interrupt the registration handshake on every renewal."""
+    original = monitor._responses
+    monkeypatch.setattr(monitor, "_responses", lambda body: _interleave(original(body)))
+
+    listener = bridge._listener
+
+    for _ in range(_CYCLES):
+        await _renew_locked(bridge)
+
+    bridge.hass.bus.async_fire.assert_called_once()
+    assert bridge._listener is listener
+    assert listener.running
+    assert not _targets(monitor)
+
+
+@pytest.mark.parametrize("fault", ["wifi", "reboot"])
+async def test_health(bridge, monitor, fault) -> None:
+    """Both EOF and channel closure require a fresh registration before more calls."""
+    health = binary_sensor.ComelitConnectivitySensor(bridge)
+    bridge.last_update_success = False
+    assert health.is_on
+    bridge.last_update_success = True
+
+    old = bridge.shared_client
+
+    if fault == "wifi":
+        monitor.reader.feed_eof()
+    else:
+        monitor.inject(_REBOOT + _LE_ID.pack(bridge._gate_channel.server_channel_id))
+
+    await _until(lambda: bridge.shared_client is not old and health.is_on)
+    monitor.inject(_RING, bridge._gate_channel.server_channel_id)
+    await _until(lambda: bridge.hass.bus.async_fire.called)
+    assert not _targets(monitor)
+
+
+@pytest.mark.parametrize("replies", [(_BAD_ACK, _RENEW), (_RENEW, _RENEW), ()])
+async def test_unconfirmed_health(bridge, monitor, monkeypatch, replies) -> None:
+    """A silent or stale registration must not keep connectivity green."""
+    health = binary_sensor.ComelitConnectivitySensor(bridge)
+    monkeypatch.setattr(coordinator, "_KEEPALIVE_TIMEOUT", _DEADLINE)
+
+    old = bridge.shared_client
+
+    with monkeypatch.context() as fault:
+        fault.setattr(monitor, "_responses", lambda body: replies if body.startswith(_REGISTRATION_OPS[0]) else ())
+        await asyncio.wait_for(_renew_locked(bridge), _WAIT_LIMIT)
+        assert not health.is_on
+
+    await _until(lambda: bridge.shared_client is not old and health.is_on)
+    assert not _targets(monitor)
+
+
+async def test_reconnect_race(bridge, monitor, monkeypatch) -> None:
+    """An unloaded entry must not install a late replacement connection."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def _pause(*args):
+        started.set()
+        await release.wait()
+
+        return await monitor.connect(*args)
+
+    monkeypatch.setattr(asyncio, "open_connection", _pause)
+    bridge._on_shared_disconnect()
+    await asyncio.wait_for(started.wait(), _WAIT_LIMIT)
+
+    await asyncio.wait_for(bridge.async_stop_shared(), _WAIT_LIMIT)
+    release.set()
+    await asyncio.sleep(0)
+    assert bridge.shared_client is None
+    assert not bridge._reconnecting
 
 
 async def test_ring_then_press(bridge, monitor, monkeypatch) -> None:
@@ -139,7 +220,7 @@ async def test_ring_then_press(bridge, monitor, monkeypatch) -> None:
 
     preview = AsyncMock(side_effect=_preview)
     monkeypatch.setattr(bridge.stream, "async_start_inbound", preview, raising=False)
-    await bridge.events_manager._local._process_message(_RING)
+    await bridge._listener._process_message(_RING)
     await asyncio.sleep(0)
     bridge.hass.bus.async_fire.assert_called_once()
 
@@ -153,7 +234,7 @@ async def test_tap_reply_is_not_ring(bridge, monitor, monkeypatch) -> None:
     original = monitor._responses
     monkeypatch.setattr(monitor, "_responses", lambda body: (body,) if body[_FLAGS] == _TARGET else original(body))
 
-    processed = _watch_reply(bridge.events_manager._local, monkeypatch)
+    processed = _watch_reply(bridge._listener, monkeypatch)
     await (await _entity(bridge, _FIRST)).async_press()
     await asyncio.wait_for(processed.wait(), _WAIT_LIMIT)
     bridge.hass.bus.async_fire.assert_not_called()
@@ -292,10 +373,8 @@ async def test_disconnect_while_queued(bridge, monitor) -> None:
         assert not task.done()
         await bridge.shared_client.disconnect()
 
-        reconnect = asyncio.create_task(bridge._reconnect_shared())
-        await asyncio.sleep(0)
-
-    await asyncio.gather(task, reconnect)
+    await task
+    await _until(lambda: bridge.registered)
     assert task.result() in ("disconnected", "connection_changed")
     assert bridge.shared_client.connected
     assert not _targets(monitor)
@@ -381,12 +460,11 @@ async def test_legacy_press(monitor) -> None:
 
 
 async def test_video_active(bridge, monitor) -> None:
-    """The listener must stay paused while video owns CTPP."""
+    """A refused press must leave the shared reader intact."""
     bridge.stream._session = Mock(active=True, stop=AsyncMock())
-    await bridge.events_manager.async_pause_local()
     assert await _press(await _entity(bridge, _FIRST)) == "busy_video"
     assert not _targets(monitor)
-    assert bridge.events_manager._local is None
+    assert bridge._listener.running
 
 
 async def test_auth_denied(monitor) -> None:
@@ -465,7 +543,6 @@ async def test_stale_poll(bridge, monitor) -> None:
 
 async def test_diagnostic(bridge) -> None:
     """Automations need the last reason even when ring events are off."""
-    await bridge.events_manager.async_stop()
     bridge.events_manager = None
 
     entities = []
@@ -530,6 +607,21 @@ async def test_keepalive_expiry(bridge, monitor, monkeypatch) -> None:
     assert not _relay_frames(monitor, _FIRST)
 
 
+def _interleave(replies):
+    if not replies:
+        return ()
+
+    ack, renewal = replies
+
+    return ack, _RING, renewal
+
+
+async def _until(predicate):
+    async with asyncio.timeout(_WAIT_LIMIT):
+        while not predicate():
+            await asyncio.sleep(0)
+
+
 async def _probe_camera(bridge, monkeypatch, probe: str) -> None:
     async def _start(*args):
         bridge.stream._session = Mock(active=True, stop=AsyncMock())
@@ -592,7 +684,7 @@ async def _held_renewal(bridge, monkeypatch):
         started.set()
         await release.wait()
 
-    monkeypatch.setattr(coordinator, "ctpp_init_sequence", _renew)
+    monkeypatch.setattr(bridge._listener, "register", _renew)
 
     renewal = asyncio.create_task(_renew_locked(bridge))
     await started.wait()

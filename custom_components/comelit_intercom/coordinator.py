@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import Awaitable
@@ -27,9 +26,9 @@ from .const import (
 )
 from .icona.channels import Channel, ChannelType
 from .icona.client import IconaBridgeClient
-from .icona.ctpp import ctpp_init_sequence
 from .icona.exceptions import ComelitError
 from .icona.tap_door import STAMP_STRIDE
+from .icona.vip_listener import CallHistory, VipEventListener
 from .opener import (
     Command,
     NotSentReason,
@@ -66,7 +65,7 @@ _STAMP_MASK = 0xFFFFFFFF
 # and, because it exchanges packets, doubles as the socket keepalive (well under
 # the client's 300s idle timeout, aligned with the panel's ~120s renewal cycle).
 _KEEPALIVE_INTERVAL = 120
-_KEEPALIVE_TIMEOUT = 20.0
+_KEEPALIVE_TIMEOUT = 5.0
 
 _GRANTED = 200
 _BACKOFF_FACTOR = 2
@@ -115,15 +114,21 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             serial_number=self.server_info.get("serial-code"),
         )
 
+    @property
+    def registered(self) -> bool:
+        """Distinguish a working event path from successful configuration reads."""
+        return self._gate_channel is not None and self._listener is not None and self._listener.running
+
+    def start(self) -> None:
+        """Keep initial registration cancellable while HA loads the platforms."""
+        self._start_task = self.entry.async_create_background_task(
+            self.hass, self.async_start_shared(), "comelit-connect"
+        )
+
     async def async_stop_shared(self) -> None:
-        """Disconnect the shared client (on unload)."""
+        """Join connection owners before releasing their channel and reader."""
         self._shutdown = True
-        self._cancel_keepalive()
-
-        if self.events_manager is not None:
-            with contextlib.suppress(Exception):
-                await self.events_manager.async_detach_local()
-
+        await _cancel(self._start_task, self._reconnect_task, self._keepalive_task)
         await self._drop_shared()
 
     async def async_open(self, target: Opener) -> Outcome:
@@ -147,29 +152,13 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Serialises CTPP negotiation (open vs. video start)."""
         return self._ctpp_lock
 
-    @property
-    def ctpp_init_ts(self) -> int:
-        """init_ts of the last CTPP init on the shared connection."""
-        return self._ctpp_init_ts
-
     async def async_start_shared(self) -> None:
-        """Connect + authenticate the shared client and open/init CTPP once.
-
-        Idempotent-ish: safe to call at setup. Also (re)starts the doorbell
-        VIP listener via the events manager once CTPP is up.
-
-        If the very first connect fails (e.g. the panel is still degraded when
-        HA restarts to recover), fall into the indefinite reconnect loop rather
-        than giving up — otherwise the connection stays dead until the next
-        restart.
-        """
+        """Retry startup after a monitor outage without blocking HA setup."""
         try:
             await self._connect_shared()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning(
-                "Initial shared connect failed (%s) — entering reconnect loop", err
-            )
-            self.hass.async_create_task(self._reconnect_shared())
+        except (ComelitError, OSError, ConfigEntryAuthFailed, ValueError):
+            await self._drop_shared()
+            self._on_shared_disconnect()
 
     async def _connect_shared(self) -> None:
         client = IconaBridgeClient(self.host, self.port)
@@ -185,145 +174,87 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _attach(self, client: IconaBridgeClient) -> None:
         self._shared_client = client
-        client.set_disconnect_callback(self._on_shared_disconnect)
 
         async with self._ctpp_lock:
             await self._open_ctpp_channels(client)
 
-        if self.events_manager is not None:
-            await self.events_manager.async_attach_local()
-
-        self._start_keepalive()
+        self._keepalive_task = self.entry.async_create_background_task(
+            self.hass, self._keepalive_loop(client), "comelit-keepalive"
+        )
+        self.async_update_listeners()
 
     async def _authenticate(self, client: IconaBridgeClient) -> None:
         if await client.authenticate(self.token) != _GRANTED:
-            raise ConfigEntryAuthFailed("Shared client authentication failed")
+            raise ConfigEntryAuthFailed("Monitor authentication failed")
 
-    async def _open_ctpp_channels(self, client: IconaBridgeClient) -> int:
-        """Open CTPP + CSPB and run the full CTPP init handshake.
-
-        Stores the init_ts so the VIP listener derives matching ACK timestamps.
-        Returns the init_ts used.
-        """
-        vip = self.vip_config or {}
-        apt = vip.get("apt-address", "")
-        sub = vip.get("apt-subaddress", 0)
-        our_addr = f"{apt}{sub}"
-
-        ctpp = await client.open_channel(_CTPP, ChannelType.CTPP, extra_data=our_addr)
+    async def _open_ctpp_channels(self, client: IconaBridgeClient) -> None:
+        apt = self.vip_config["apt-address"]
+        sub = self.vip_config["apt-subaddress"]
+        ctpp = await client.open_channel(_CTPP, ChannelType.CTPP, extra_data=f"{apt}{sub}")
         await client.open_channel("CSPB", ChannelType.CSPB)
 
         self._stamps = count(int(time.time()), STAMP_STRIDE)
+        self._listener = VipEventListener(client, ctpp, apt, sub, self._ring, self._history, self._reader_lost)
 
-        ts = self._next_seed()
-        await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
-        self._ctpp_init_ts = ts
+        async with asyncio.timeout(_KEEPALIVE_TIMEOUT):
+            await self._listener.register(self._next_seed())
+
         self._gate_channel = ctpp
-        _LOGGER.info("Shared CTPP opened for VIP events (%s, ts=0x%08X)", our_addr, ts)
-        return ts
 
     def _next_seed(self) -> int:
         return next(self._stamps) & _STAMP_MASK
 
-    def _start_keepalive(self) -> None:
-        """(Re)start the periodic keepalive loop.
+    def _ring(self, payload: dict) -> None:
+        if self.events_manager and not self._shutdown:
+            self.events_manager.handle_ring(payload)
 
-        A *background* task so HA's startup bootstrap doesn't wait on this
-        never-ending loop (a tracked task makes bootstrap time out with a
-        "blocking startup" warning before moving on).
-        """
-        self._cancel_keepalive()
-        self._keepalive_task = self.entry.async_create_background_task(
-            self.hass, self._keepalive_loop(), "comelit-keepalive"
-        )
+    def _reader_lost(self) -> None:
+        if self._gate_channel is not None:
+            self._on_shared_disconnect()
 
-    def _cancel_keepalive(self) -> None:
-        if self._keepalive_task is not None and not self._keepalive_task.done():
-            self._keepalive_task.cancel()
-        self._keepalive_task = None
-
-    async def _keepalive_loop(self) -> None:
-        """Re-assert the CTPP ring registration every _KEEPALIVE_INTERVAL.
-
-        The panel expires our registration if we don't periodically re-assert
-        it; once expired the socket stays up but no rings are delivered. So this
-        re-runs the CTPP init handshake in place (see _reregister_ctpp), which
-        re-registers AND — because it exchanges packets with the panel — resets
-        the receive-loop idle timer, so the connection never goes idle-dead.
-        Skipped while a video/inbound session is active (it has borrowed the
-        CTPP channel). On failure it forces a full reconnect rather than assuming
-        the receive loop will — a half-open socket can leave the receive loop
-        blocked while the panel silently stopped delivering rings, so this is the
-        health check that recovers it.
-        """
-        while True:
+    async def _keepalive_loop(self, client: IconaBridgeClient) -> None:
+        while self.registered and not self._shutdown:
             await asyncio.sleep(_KEEPALIVE_INTERVAL)
-            client = self._shared_client
-            if client is None or not client.connected:
-                return
-            if self.stream.session_active:
-                continue
 
-            try:
-                async with self._ctpp_lock:
-                    await asyncio.wait_for(self._reregister_ctpp(client), timeout=_KEEPALIVE_TIMEOUT)
-            except Exception:  # noqa: BLE001
-                _LOGGER.warning("Keepalive failed — forcing reconnect", exc_info=True)
-                self._on_shared_disconnect()
-                return
+            async with self._ctpp_lock:
+                if not self.stream.session_active:
+                    await self._reregister_ctpp(client)
 
     async def _reregister_ctpp(self, client: IconaBridgeClient) -> None:
+        if client is not self._shared_client or not self.registered:
+            return
+
         self._renewing = True
 
         try:
-            if self.events_manager is not None:
-                await self.events_manager.async_detach_local()
-
-            await self._renew(client)
-
-            if self.events_manager is not None:
-                await self.events_manager.async_attach_local()
+            async with asyncio.timeout(_KEEPALIVE_TIMEOUT):
+                await self._listener.register(self._next_seed())
+        except (OSError, ComelitError):
+            _LOGGER.warning("CTPP registration unconfirmed")
+            self._on_shared_disconnect()
         finally:
             self._renewing = False
 
-    async def _renew(self, client: IconaBridgeClient) -> None:
-        ctpp = client.get_channel(_CTPP)
-
-        if ctpp is None:
-            raise RuntimeError("Cannot renew a closed CTPP channel")
-
-        apt = self.vip_config.get("apt-address", "")
-        sub = self.vip_config.get("apt-subaddress", 0)
-        ts = self._next_seed()
-        await ctpp_init_sequence(client, ctpp, apt, sub, f"{apt}{sub}", ts)
-        self._ctpp_init_ts = ts
-
     def _on_shared_disconnect(self) -> None:
-        """Called by the shared client when its TCP connection drops.
+        self._gate_channel = None
+        self.async_update_listeners()
 
-        Schedules a reconnect: re-auth → re-open CTPP → restart listener.
-        """
-        if self._shared_client is None:
+        if self._shutdown or self._reconnecting or (self._reconnect_task and not self._reconnect_task.done()):
             return
 
-        self._gate_channel = None
-        self.hass.async_create_task(self._reconnect_shared())
+        self._reconnect_task = self.entry.async_create_background_task(
+            self.hass, self._reconnect_shared(), "comelit-reconnect"
+        )
 
     async def _reconnect_shared(self) -> None:
-        if self._reconnecting:
+        if self._reconnecting or self._shutdown:
             return
 
         self._reconnecting = True
-        self._cancel_keepalive()
 
         try:
-            with contextlib.suppress(Exception):
-                await self.stream.async_stop_for_reconnect()
-
-            if self.events_manager is not None:
-                with contextlib.suppress(Exception):
-                    await self.events_manager.async_detach_local()
-
+            await _cancel(self._keepalive_task)
+            await self.stream.async_stop_for_reconnect()
             await self._drop_shared()
             await self._retry_shared()
         finally:
@@ -332,7 +263,11 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _init_connection(self) -> None:
         self._shared_client: IconaBridgeClient | None = None
         self._ctpp_lock = asyncio.Lock()
-        self._ctpp_init_ts = 0
+        self._listener: VipEventListener | None = None
+        self._history = CallHistory()
+
+        self._start_task: asyncio.Task | None = None
+        self._reconnect_task: asyncio.Task | None = None
         self._reconnecting = False
         self._keepalive_task: asyncio.Task[None] | None = None
         self._shutdown = False
@@ -364,11 +299,15 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _drop_shared(self) -> None:
         self._gate_channel = None
+        listener, self._listener = self._listener, None
+
+        if listener is not None:
+            await listener.stop()
+
         client, self._shared_client = self._shared_client, None
 
         if client is not None:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+            await client.disconnect()
 
     async def _retry_shared(self) -> None:
         backoff = _RECONNECT_BACKOFF_START
@@ -500,12 +439,19 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _poll(self) -> dict[str, Any]:
         try:
             await self.client.connect()
-
-            if await self.client.authenticate(self.token) != _GRANTED:
-                raise ConfigEntryAuthFailed("Authentication failed")
+            await self._authenticate(self.client)
 
             await self._load_server_info()
 
             return await self._load_config()
         finally:
             await self.client.disconnect()
+
+
+async def _cancel(*tasks: asyncio.Task | None) -> None:
+    active = [task for task in tasks if task and not task.done()]
+
+    for task in active:
+        task.cancel()
+
+    await asyncio.gather(*active, return_exceptions=True)

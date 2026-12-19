@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 
 from .channels import Channel, ChannelType, ViperMessageId
@@ -58,7 +58,6 @@ class IconaBridgeClient:
 
         self._channels: dict[str, Channel] = {}
         self._request_id = 0
-        self._disconnect_callback: Callable[[], None] | None = None
 
     @property
     def connected(self) -> bool:
@@ -92,10 +91,6 @@ class IconaBridgeClient:
 
         if writer:
             await _finish_close(writer)
-
-    def set_disconnect_callback(self, callback: Callable[[], None]) -> None:
-        """Notify the connection owner when the receive loop fails."""
-        self._disconnect_callback = callback
 
     async def authenticate(self, token: str) -> int:
         """Return the monitor response code without exposing the credential."""
@@ -272,8 +267,6 @@ class IconaBridgeClient:
         except (OSError, EOFError, ProtocolError, asyncio.QueueFull, ValueError):
             self._invalidate()
 
-            if self._disconnect_callback:
-                self._disconnect_callback()
 
     async def _read_packet(self) -> tuple[int, bytes]:
         header = await self._reader.readexactly(HEADER_SIZE)

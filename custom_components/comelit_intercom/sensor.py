@@ -20,7 +20,7 @@ from homeassistant.util import dt as dt_util
 
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .events import SOURCE_NONE, ring_attributes, signal_doorbell, signal_source
+from .events import SOURCE_NONE, ring_attributes, signal_doorbell
 from .opener import Status
 
 
@@ -169,36 +169,25 @@ class ComelitRingCountSensor(RestoreSensor):
         self.async_write_ha_state()
 
 
-class ComelitEventsSourceSensor(SensorEntity):
-    """Active doorbell-events source: local or none."""
+class ComelitEventsSourceSensor(ComelitEntity, SensorEntity):
+    """Expose local event availability even after a failed poll."""
 
-    _attr_has_entity_name = True
+    def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry.unique_id}_events_source"
+
     _attr_name = "Events source"
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ["local", "none"]
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:transit-connection-variant"
 
-    def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
-        """Initialize."""
-        self._coordinator = coordinator
-        self._attr_unique_id = f"{coordinator.entry.unique_id}_events_source"
-        self._attr_device_info = coordinator.device_info
+    @property
+    def available(self) -> bool:
+        """Keep connection failures visible independently of polling."""
+        return True
 
     @property
     def native_value(self) -> str:
-        mgr = self._coordinator.events_manager
-        return mgr.source if mgr else SOURCE_NONE
-
-    async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass,
-                signal_source(self._coordinator.entry.entry_id),
-                self._handle_source,
-            )
-        )
-
-    @callback
-    def _handle_source(self, _source: str) -> None:
-        self.async_write_ha_state()
+        """Expose whether the entry can publish a ring."""
+        manager = self.coordinator.events_manager
+        return manager.source if manager else SOURCE_NONE

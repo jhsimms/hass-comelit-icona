@@ -45,12 +45,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
         events_manager = ComelitEventsManager(hass, entry, coordinator)
         coordinator.events_manager = events_manager
 
-    # Bring up the single shared, persistent, authenticated ICONA connection
-    # (the sole owner of the ViP CTPP registration). This also attaches the
-    # doorbell VIP listener. Runs in the background so nothing blocks setup.
-    entry.async_create_background_task(
-        hass, coordinator.async_start_shared(), "comelit_shared_start"
-    )
+    coordinator.start()
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.async_on_state_change(coordinator.async_update_listeners))
@@ -61,12 +56,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> bool:
     """Unload a config entry."""
     coordinator = entry.runtime_data
-    if coordinator.events_manager is not None:
-        await coordinator.events_manager.async_stop()
-    await coordinator.stream.async_shutdown()
-    # Disconnect the single shared ICONA connection (releases the CTPP
-    # registration on the device).
     await coordinator.async_stop_shared()
+    await coordinator.stream.async_shutdown()
+
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 

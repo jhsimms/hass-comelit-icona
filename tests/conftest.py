@@ -23,7 +23,8 @@ _REQUEST_OFFSET = 12
 _INIT = bytes.fromhex("c018")
 _FLAGS = slice(6, 10)
 _REGISTRATION = bytes.fromhex("0011 0040")
-_ACK = bytes.fromhex("0018 04030201 0000")
+_ACK = bytes.fromhex("0018")
+_STAMP = slice(2, 6)
 _RENEW = bytes.fromhex("6018 04030201 0010")
 _OK = 200
 _DENIED = 403
@@ -85,7 +86,7 @@ class Monitor:
             return (json.dumps(self._json(json.loads(body))).encode(),)
 
         if body.startswith(_INIT) and body[_FLAGS] == _REGISTRATION:
-            return _ACK, _RENEW
+            return _ACK + body[_STAMP] + bytes.fromhex("0000"), _RENEW
 
         return ()
 

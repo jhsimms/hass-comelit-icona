@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import re
 import struct
@@ -12,12 +11,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from .channels import Channel
 from .client import IconaBridgeClient
-from .const import is_verbose_logging
-from .ctpp import _VIP_ACK_TS_INCR
-from .protocol import encode_call_response_ack
-
-_LOGGER = logging.getLogger(__name__)
+from .exceptions import ComelitError, ProtocolError
+from .protocol import encode_call_response_ack, encode_ctpp_init
 
 # CTPP prefixes sent by the device.
 PREFIX_ACK = 0x1800
@@ -33,6 +30,10 @@ ACTION_REGISTRATION_RENEWAL = 0x0010
 
 MIN_MSG_SIZE = 8
 
+_LOGGER = logging.getLogger(__name__)
+_VIP_ACK_TS_INCR = 0x01010000
+_TAG_DIRECTION = 0x80
+_STAMP_BYTES = struct.Struct("<HBB")
 _ACTION = struct.Struct(">6xH")
 _FLAGS = struct.Struct(">8xH")
 _HEAD = struct.Struct("<HI")
@@ -103,89 +104,65 @@ def _extract_caller(addresses: list[str], our_apt: str) -> str:
 class VipEventListener:
     """Listens for VIP ring events on the shared client's CTPP channel."""
 
-    def __init__(self, client: IconaBridgeClient, apt_address: str, apt_subaddress: int,
-                 on_ring: Callable[[dict], None], init_ts: int, history: CallHistory) -> None:
+    def __init__(self, client: IconaBridgeClient, channel: Channel, apt: str, sub: int,
+                 on_ring: Callable[[dict], None], history: CallHistory, on_loss: Callable[[], None]) -> None:
         self._client = client
-        self._apt = apt_address
-        self._our_addr = f"{apt_address}{apt_subaddress}"
-        self._on_ring = on_ring
-        self._ack_ts = (init_ts + _VIP_ACK_TS_INCR) & _STAMP_MASK
+        self._channel = channel
+        self._apt = apt
+        self._sub = sub
+        self._our_addr = f"{apt}{sub}"
 
-        self._channel = None
-        self._task: asyncio.Task | None = None
-        self._running = False
+        self._on_ring = on_ring
         self._history = history
-        self.restart_count = 0
+        self._on_loss = on_loss
+        self._stamp = 0
+        self._ack_seen = False
+
+        self._ready = asyncio.Event()
+        self._task: asyncio.Task | None = None
 
     @property
     def running(self) -> bool:
-        return self._running and self._task is not None and not self._task.done()
+        """Connectivity requires a live reader and an open channel."""
+        return self._channel.is_open and self._task is not None and not self._task.done()
 
-    async def start(self) -> None:
-        """Attach to the already-open CTPP channel and begin listening.
+    async def register(self, stamp: int) -> None:
+        """Keep reading calls while waiting for the matching ACK and renewal."""
+        self._stamp = stamp
+        self._ack_seen = False
+        self._ready.clear()
 
-        The coordinator opens and initialises CTPP before calling start(); we
-        only look it up and read from its response queue — no channel open, no
-        init, no ACK pair here.
-        """
-        ctpp = self._client.get_channel("CTPP")
-        if ctpp is None:
-            raise RuntimeError(
-                "CTPP channel not open — coordinator must open/init CTPP "
-                "before starting the VIP listener"
-            )
-        self._channel = ctpp
-        self._running = True
-        self._task = asyncio.create_task(self._listen_loop())
-        _LOGGER.info("VIP event listener attached to CTPP (%s)", self._our_addr)
+        if self._task is None:
+            self._task = asyncio.create_task(self._listen_loop())
 
-    async def stop_task(self) -> None:
-        """Cancel the read loop only — LEAVE CTPP/CSPB open for video reuse."""
-        self._running = False
-        if self._task and not self._task.done():
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-        self._task = None
+        await self._client.send_binary(self._channel, encode_ctpp_init(self._apt, self._sub, stamp))
+        await self._ready.wait()
+
+        if not self.running or not self._ack_seen:
+            raise ProtocolError("CTPP registration lost")
 
     async def stop(self) -> None:
-        """Stop the listener task. Channels are owned by the coordinator."""
-        await self.stop_task()
+        """Join the reader before releasing its socket."""
+        task, self._task = self._task, None
+
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _listen_loop(self) -> None:
-        """Read binary CTPP messages and dispatch ring events.
+        try:
+            while True:
+                await self._process_message(await self._channel.response_queue.get())
+        except (asyncio.QueueShutDown, ComelitError, OSError):
+            _LOGGER.debug("CTPP channel unavailable")
+        except Exception:
+            _LOGGER.warning("CTPP reader failed")
+        finally:
+            self._ack_seen = False
+            self._ready.set()
 
-        Auto-restarts after unhandled exceptions, up to 5 times in 60s, then
-        re-raises so the coordinator's disconnect/reconnect path takes over.
-        """
-        _RESTART_LIMIT = 5
-        _RESTART_WINDOW = 60.0
-        restart_times: list[float] = []
-
-        while self._running:
-            try:
-                queue = self._channel.response_queue
-                while self._running:
-                    try:
-                        data = await asyncio.wait_for(queue.get(), timeout=60.0)
-                    except TimeoutError:
-                        continue
-                    await self._process_message(data)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                now = time.time()
-                restart_times = [t for t in restart_times if now - t < _RESTART_WINDOW]
-                restart_times.append(now)
-                self.restart_count += 1
-                _LOGGER.error(
-                    "VIP listener loop crashed (restart #%d)", self.restart_count,
-                    exc_info=True,
-                )
-                if len(restart_times) > _RESTART_LIMIT:
-                    _LOGGER.error("VIP listener exceeded restart limit — escalating")
-                    raise
-                await asyncio.sleep(1)
+            if self._task is not None:
+                self._on_loss()
 
     async def _process_message(self, data: bytes) -> None:
         msg = parse_ctpp_message(data)
@@ -195,13 +172,21 @@ class VipEventListener:
 
         kind = msg["prefix"], msg["action"]
 
-        if kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
-            await self._send_renewal_ack(msg["addresses"])
+        if kind == (PREFIX_ACK, ACTION_IDLE) and _matches_stamp(self._stamp, msg["timestamp"]):
+            self._ack_seen = True
+        elif kind == (PREFIX_VIP_EVENT, ACTION_REGISTRATION_RENEWAL):
+            await self._renewal(msg["addresses"])
         elif msg["prefix"] == PREFIX_CALL_INIT or kind == (PREFIX_VIP_EVENT, ACTION_IN_ALERTING):
-            await self._send_renewal_ack(msg["addresses"])
             self._ring(msg)
+            await self._send_renewal_ack(msg["addresses"])
         elif kind == (PREFIX_VIDEO_EVENT, ACTION_IDLE):
             self._missed_call()
+
+    async def _renewal(self, addresses: list[str]) -> None:
+        await self._send_renewal_ack(addresses)
+
+        if self._ack_seen:
+            self._ready.set()
 
     def _ring(self, msg: dict) -> None:
         wire = _extract_caller(msg["addresses"], self._apt)
@@ -240,32 +225,13 @@ class VipEventListener:
                 return sorted_unique[0], sorted_unique[-1]
         return self._our_addr, self._apt
 
-    async def _send_renewal_ack(self, addresses: list[str] | None = None) -> None:
-        """Send the ACK pair (0x1800 + 0x1820) using init_ts + 0x01010000.
+    async def _send_renewal_ack(self, addresses: list[str]) -> None:
+        caller, callee = self._resolve_ack_addresses(addresses)
+        stamp = (self._stamp + _VIP_ACK_TS_INCR) & _STAMP_MASK
 
-        Addresses are resolved from the renewal message itself when available,
-        since the device's binary VIP address may differ from config.
-        """
-        caller, callee = (
-            self._resolve_ack_addresses(addresses)
-            if addresses
-            else (self._our_addr, self._apt)
-        )
-        try:
-            await self._client.send_binary(
-                self._channel,
-                encode_call_response_ack(caller, callee, self._ack_ts),
-            )
-            await self._client.send_binary(
-                self._channel,
-                encode_call_response_ack(
-                    caller, callee, self._ack_ts, prefix=PREFIX_CONFIRM
-                ),
-            )
-            if is_verbose_logging():
-                _LOGGER.debug("VIP: sent renewal ACK pair (ack_ts=0x%08X)", self._ack_ts)
-        except Exception:
-            _LOGGER.warning("VIP: failed to send renewal ACK", exc_info=True)
+        for prefix in (PREFIX_ACK, PREFIX_CONFIRM):
+            frame = encode_call_response_ack(caller, callee, stamp, prefix=prefix)
+            await self._client.send_binary(self._channel, frame)
 
     def _fire(self, caller: str, event_type: Literal["ring", "missed_call"], now: float) -> None:
         key = event_type, _canonical(caller)
@@ -306,3 +272,12 @@ def _ignore_frame(data: bytes, msg: dict | None) -> bool:
         _LOGGER.warning("Unrecognized opcode 0x%04X length %d", PREFIX_CALL_INIT, len(data))
 
     return True
+
+
+def _matches_stamp(sent: int, reply: int) -> bool:
+    if sent == reply:
+        return True
+
+    tag, sequence, ack = _STAMP_BYTES.unpack(sent.to_bytes(_STAMP_BYTES.size, "little"))
+
+    return _STAMP_BYTES.pack(tag ^ _TAG_DIRECTION, ack, sequence) == reply.to_bytes(_STAMP_BYTES.size, "little")

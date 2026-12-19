@@ -49,8 +49,8 @@ class ComelitConnectivitySensor(ComelitEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool:
-        """Return True when the last poll succeeded."""
-        return self.coordinator.last_update_success
+        """A configuration poll cannot confirm ring delivery."""
+        return self.coordinator.registered
 
     @property
     def available(self) -> bool:
