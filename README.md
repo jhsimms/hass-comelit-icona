@@ -15,6 +15,21 @@ The monitor receives the token in plaintext over TCP port 64100. Reserve its
 address and isolate the connection from untrusted clients. Home Assistant stores
 the token in its configuration. Protect your backups.
 
+## Gate buttons
+
+Use **Open Gate** to request a momentary pulse. Each button identifies a door
+or actuator by address and output. Check the mapping on the monitor before
+using a button in an automation. Two buttons can share a label.
+
+**An error can mean the gate moved.** The monitor can accept a command without
+confirming it. Home Assistant reports that outcome as indeterminate. Check the
+gate before another press. Avoid automatic retries.
+
+The integration sends at most one sequence per press. A request expires after
+two seconds, including time waiting for the shared connection. The integration
+suppresses another press of the same output for three seconds and refuses
+commands during an active video call.
+
 ## Doorbell events
 
 The local CTPP listener sends `comelit_intercom_doorbell` events. If the local

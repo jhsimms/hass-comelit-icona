@@ -17,9 +17,5 @@ class ProtocolError(ComelitError):
     """Unexpected data in the wire protocol."""
 
 
-class DoorOpenError(ComelitError):
-    """Failed to open a door."""
-
-
 class VideoCallError(ComelitError):
     """Failed to establish video call."""

@@ -1,50 +1,68 @@
-"""Button platform for the Comelit intercom.
-
-Exposes an "Answer doorbell" button that starts two-way audio (TX) for an
-active inbound call. The inbound call itself is answered automatically when
-the device rings (see coordinator.async_start_inbound_video); pressing this
-button opens the microphone path so the visitor can hear us.
-"""
-
-from __future__ import annotations
-
-import logging
+"""Momentary actions for the local monitor."""
 
 from homeassistant.components.button import ButtonEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from . import ComelitConfigEntry
+from .const import DOMAIN
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-
-_LOGGER = logging.getLogger(__name__)
+from .opener import Opener, Outcome, openers
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ComelitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Comelit button entities."""
-    coordinator: ComelitDataUpdateCoordinator = entry.runtime_data
-    async_add_entities([ComelitAnswerDoorbellButton(coordinator)])
+    """Create a button per physical relay and one for inbound audio."""
+    coordinator = entry.runtime_data
+    async_add_entities([ComelitAnswerDoorbellButton(coordinator), *_buttons(coordinator)])
+
+
+class OpenButton(ComelitEntity, ButtonEntity):
+    """Request a pulse without claiming to know the gate position."""
+
+    def __init__(self, coordinator: ComelitDataUpdateCoordinator, target: Opener, name: str) -> None:
+        super().__init__(coordinator)
+        self._target = target
+        self._attr_unique_id = _identifier(coordinator, target)
+        self._attr_translation_placeholders = {"name": name}
+
+    _attr_translation_key = "open"
+
+    @property
+    def available(self) -> bool:
+        """A renamed relay remains valid while a missing or ambiguous one does not."""
+        return super().available and self._target in openers(self.coordinator.vip_config)
+
+    async def async_press(self) -> None:
+        """Report uncertainty so automations cannot mistake submission for success."""
+        outcome = await self.coordinator.async_open(self._target)
+
+        if outcome is not Outcome.ACKNOWLEDGED:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key=outcome.value)
 
 
 class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
-    """Button to answer an active inbound doorbell call with two-way audio."""
-
-    _attr_name = "Answer doorbell"
+    """Start audio for an existing inbound call."""
 
     def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
-        """Initialize the answer doorbell button entity."""
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.entry.unique_id}_answer_doorbell"
 
+    _attr_translation_key = "answer"
+
     async def async_press(self) -> None:
-        """Start two-way audio for the active inbound call."""
-        _LOGGER.info("Answering doorbell — starting audio")
-        try:
-            await self.coordinator.async_answer_inbound()
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("Failed to answer doorbell")
+        """Request talk-back for the current caller."""
+        await self.coordinator.async_answer_inbound()
+
+
+def _buttons(coordinator: ComelitDataUpdateCoordinator) -> list[OpenButton]:
+    return [OpenButton(coordinator, target, name) for target, name in openers(coordinator.vip_config).items()]
+
+
+def _identifier(coordinator: ComelitDataUpdateCoordinator, target: Opener) -> str:
+    return f"{coordinator.entry.unique_id}_{target.kind}_{target.address}_{target.output}"

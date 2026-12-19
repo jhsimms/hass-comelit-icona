@@ -54,5 +54,26 @@
         }
       }
     }
+  },
+  "entity": {
+    "button": {
+      "open": {
+        "name": "Open {name}"
+      },
+      "answer": {
+        "name": "Answer doorbell"
+      }
+    }
+  },
+  "exceptions": {
+    "not_sent": {
+      "message": "The monitor was unavailable, the request expired, or a duplicate press was suppressed. No pulse was sent."
+    },
+    "rejected": {
+      "message": "The relay mapping is missing or ambiguous. Check the address book."
+    },
+    "indeterminate": {
+      "message": "The gate may have moved. The monitor did not confirm the command. Check the gate before pressing again."
+    }
   }
 }

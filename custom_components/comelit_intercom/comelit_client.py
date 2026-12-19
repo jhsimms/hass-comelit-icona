@@ -3,18 +3,16 @@
 import asyncio
 import json
 import logging
-import random
 import struct
 import time
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any
 
 # Protocol Constants
 ICONA_BRIDGE_PORT = 64100  # TCP port for ICONA Bridge protocol
+
 HEADER_MAGIC = b"\x00\x06"  # All messages start with these magic bytes
 HEADER_SIZE = 8  # Fixed header size: magic(2) + length(2) + request_id(2) + padding(2)
-NULL = b"\x00"
 
 
 class MessageType(IntEnum):
@@ -22,9 +20,6 @@ class MessageType(IntEnum):
 
     COMMAND = 0xABCD  # Opens a channel
     END = 0x01EF  # Closes a channel
-    OPEN_DOOR_INIT = 0x18C0  # Initialize door opening sequence
-    OPEN_DOOR = 0x1800  # Send open door command
-    OPEN_DOOR_CONFIRM = 0x1820  # Confirm door opening
 
 
 class ViperChannelType(IntEnum):
@@ -33,8 +28,6 @@ class ViperChannelType(IntEnum):
     SERVER_INFO = 20
     UAUT = 2
     UCFG = 3
-    CTPP = 7
-    CSPB = 8
 
 
 class Channel:
@@ -43,8 +36,6 @@ class Channel:
     UAUT = "UAUT"
     UCFG = "UCFG"
     INFO = "INFO"
-    CTPP = "CTPP"
-    CSPB = "CSPB"
 
 
 @dataclass
@@ -56,7 +47,7 @@ class ChannelData:
     sequence: int
 
 
-_WIRE_TYPES = {"UAUT": 7, "UCFG": 2, "INFO": 20, "CTPP": 16, "CSPB": 17}
+_WIRE_TYPES = {"UAUT": 7, "UCFG": 2, "INFO": 20}
 _OPEN_SEQUENCE = 2
 _RESPONSE_HEADER = struct.Struct("<2xHH2x")
 _CHANNEL_REPLY = struct.Struct("<HH")
@@ -78,8 +69,7 @@ class IconaBridgeClient:
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self.open_channels: dict[str, ChannelData] = {}
-        # Per-connection token counter for TAP-framed door frames (1456S).
-        self._tap_token: int | None = None
+
         # Start with a semi-random request ID to avoid conflicts
         # The device tracks requests by ID, so we need unique values.
         # Use time.monotonic() so this works without a running event loop.
@@ -135,30 +125,17 @@ class IconaBridgeClient:
         header = self._create_header(len(json_bytes), request_id)
         return header + json_bytes
 
-    def _create_binary_packet_from_buffers(
-        self, request_id: int, *buffers: bytes
-    ) -> bytes:
-        """Create a binary message packet from multiple buffers"""
-        body = b"".join(buffers)
-        header = self._create_header(len(body), request_id)
-        return header + body
-
     def _create_command_packet(
         self,
         request_id: int,
         seq: int,
         msg_type: int,
         channel: str | None = None,
-        additional_data: str | None = None,
     ) -> bytes:
         body = struct.pack("<HH", msg_type, seq)
 
         if channel:
             body += struct.pack("<I4sxHx", _WIRE_TYPES[channel], channel.encode("ascii"), request_id)
-
-        if additional_data:
-            extra = additional_data.encode("ascii") + NULL
-            body += struct.pack("<I", len(extra)) + extra
 
         return self._create_header(len(body)) + body
 
@@ -184,14 +161,14 @@ class IconaBridgeClient:
         return {"type": "binary_data", "data": body}
 
     async def _open_channel(
-        self, channel: str, additional_data: str | None = None
+        self, channel: str
     ) -> ChannelData:
         if channel in self.open_channels:
             return self.open_channels[channel]
 
         self.request_id += 1
         await self._write_packet(self._create_command_packet(
-            self.request_id, 1, MessageType.COMMAND, channel, additional_data
+            self.request_id, 1, MessageType.COMMAND, channel
         ))
 
         response = await self._read_response()
@@ -294,429 +271,6 @@ class IconaBridgeClient:
             return response["data"]
         await self._close_channel(channel)
         return None
-
-    async def list_doors(self) -> list[dict]:
-        """List all available doors"""
-        config = await self.get_config("all")
-        if config and "vip" in config:
-            return (
-                config["vip"]
-                .get("user-parameters", {})
-                .get("opendoor-address-book", [])
-            )
-        return []
-
-    def _string_to_buffer(self, s: str, null_terminated: bool = False) -> bytes:
-        """Convert string to bytes buffer"""
-        b = s.encode("ascii")
-        if null_terminated:
-            b += NULL
-        return b
-
-    # ------------------------------------------------------------------
-    # Peer/TAP door opening (Comelit 1456S — opendoor-action "peer")
-    # ------------------------------------------------------------------
-
-    def _addr10(self, addr: str) -> bytes:
-        """Encode a VIP address as the 10-byte padded form used by TAP frames."""
-        raw = str(addr).encode("ascii", errors="strict")
-        if len(raw) > 10:
-            raise ValueError(f"VIP address too long: {addr!r}")
-        return raw.ljust(10, b"\x00")[:10]
-
-    def _next_tap_token(self) -> bytes:
-        """Return a monotonically increasing 4-byte token for TAP frames."""
-        if self._tap_token is None:
-            self._tap_token = random.getrandbits(32) & 0xFFFFFFFF
-        else:
-            self._tap_token = (self._tap_token + 1) & 0xFFFFFFFF
-        return struct.pack("<I", self._tap_token)
-
-    def _create_tap_packet(
-        self,
-        channel_id: int,
-        opcode: int,
-        token: bytes,
-        payload: bytes,
-        dst: str,
-        src: str,
-    ) -> bytes:
-        """Create a TAP-framed CTPP packet."""
-        if len(token) != 4:
-            raise ValueError("TAP token must be 4 bytes")
-        payload_len = len(payload)
-        pad = (4 - (payload_len % 4)) % 4
-
-        body = bytearray()
-        body += struct.pack("<H", int(opcode) & 0xFFFF)
-        body += token
-        body += (payload_len & 0x7FF).to_bytes(2, "big")
-        body += payload
-        if pad:
-            body += b"\x00" * pad
-        body += b"\xff\xff\xff\xff"
-        body += self._addr10(dst)
-        body += self._addr10(src)
-
-        return self._create_binary_packet_from_buffers(channel_id, bytes(body))
-
-    async def _open_door_peer_tap(self, vip: dict, door_item: dict) -> None:
-        """Open a peer-bound door using the TAP sequence required by 1456S."""
-        vip_base = str(vip["apt-address"])
-        apt_full = f"{vip_base}{vip.get('apt-subaddress', '')}"
-        door_addr = str(door_item["apt-address"])
-        output_index = int(door_item["output-index"])
-        dst_addr = f"{vip_base}{output_index}"
-        door_name = door_item.get("name", "Unknown")
-
-        self.logger.info(
-            "Starting peer/TAP door sequence door=%s apt_full=%s door_addr=%s output_index=%s",
-            door_name,
-            apt_full,
-            door_addr,
-            output_index,
-        )
-
-        opened_channels: list[ChannelData] = []
-        try:
-            ctpp = await self._open_channel(Channel.CTPP, apt_full)
-            opened_channels.append(ctpp)
-
-            for channel_name in (Channel.CSPB, Channel.INFO):
-                try:
-                    opened_channels.append(await self._open_channel(channel_name))
-                except Exception as err:  # noqa: BLE001
-                    self.logger.debug(
-                        "Optional channel %s could not be opened for peer/TAP sequence: %s",
-                        channel_name,
-                        err,
-                    )
-
-            reg_cid = random.getrandbits(16) & 0xFFFF
-            reg_payload = (
-                b"\x00\x40"
-                + struct.pack("<H", reg_cid)
-                + self._addr10(apt_full)
-                + struct.pack("<H", 0x0E10)
-                + b"\x00"
-            )
-            await self._write_packet(
-                self._create_tap_packet(
-                    ctpp.id,
-                    MessageType.OPEN_DOOR_INIT,
-                    self._next_tap_token(),
-                    reg_payload,
-                    apt_full,
-                    vip_base,
-                )
-            )
-            await asyncio.sleep(0.20)
-
-            op_payload = b"\x00\x2d" + self._addr10(door_addr) + bytes([output_index])
-            token_door = self._next_tap_token()
-            token_init = self._next_tap_token()
-            packets = [
-                self._create_tap_packet(
-                    ctpp.id, MessageType.OPEN_DOOR, token_door, b"", dst_addr, door_addr
-                ),
-                self._create_tap_packet(
-                    ctpp.id, MessageType.OPEN_DOOR_CONFIRM, token_door, b"", dst_addr, door_addr
-                ),
-                self._create_tap_packet(
-                    ctpp.id, MessageType.OPEN_DOOR_INIT, token_init, op_payload, dst_addr, door_addr
-                ),
-                self._create_tap_packet(
-                    ctpp.id, MessageType.OPEN_DOOR, token_door, b"", dst_addr, door_addr
-                ),
-                self._create_tap_packet(
-                    ctpp.id, MessageType.OPEN_DOOR_CONFIRM, token_door, b"", dst_addr, door_addr
-                ),
-            ]
-            for packet in packets:
-                await self._write_packet(packet)
-
-            self.logger.info("Peer/TAP door '%s' open command sent", door_name)
-            await asyncio.sleep(1.0)
-        finally:
-            for channel in reversed(opened_channels):
-                try:
-                    if channel.channel in self.open_channels:
-                        await self._close_channel(channel)
-                except Exception as err:  # noqa: BLE001
-                    self.logger.debug(
-                        "Failed to close peer/TAP channel %s cleanly: %s",
-                        channel.channel,
-                        err,
-                    )
-
-    async def _open_door_init(self, vip: dict):
-        """Initialize door opening sequence
-
-        This establishes a control channel (CTPP) for the apartment.
-        The init message contains specific byte patterns that the device
-        expects for proper door control authorization.
-        """
-        apt_address = f"{vip['apt-address']}{vip.get('apt-subaddress', '')}"
-        channel = await self._open_channel(Channel.CTPP, apt_address)
-
-        # Build initialization message with specific byte patterns
-        # These bytes were discovered through protocol analysis and must be exact
-        buffers = [
-            bytes([0xC0, 0x18, 0x5C, 0x8B]),  # Message type and fixed pattern
-            bytes([0x2B, 0x73, 0x00, 0x11]),  # Fixed pattern (possibly version/flags)
-            bytes([0x00, 0x40, 0xAC, 0x23]),  # Fixed pattern
-            self._string_to_buffer(apt_address, True),  # Full apartment address
-            bytes([0x10, 0x0E]),  # Fixed values
-            bytes([0x00, 0x00, 0x00, 0x00]),  # Padding
-            bytes([0xFF, 0xFF, 0xFF, 0xFF]),  # All-ones pattern (broadcast/wildcard?)
-            self._string_to_buffer(apt_address, True),  # Apartment address again
-            self._string_to_buffer(
-                vip["apt-address"], True
-            ),  # Base address without subaddress
-            NULL,
-        ]
-        packet = self._create_binary_packet_from_buffers(channel.id, *buffers)
-        await self._write_packet(packet)
-
-        # The device sends two responses to initialization
-        # These often timeout on some firmware versions, but the channel
-        # is still established successfully
-        try:
-            await asyncio.wait_for(self._read_response(), timeout=2.0)
-            await asyncio.wait_for(self._read_response(), timeout=2.0)
-        except TimeoutError:
-            self.logger.warning(
-                "Timeout waiting for CTPP init responses - continuing anyway"
-            )
-
-    async def open_door(self, vip: dict, door_item: dict):
-        """Open a specific door
-
-        The door opening sequence involves multiple steps:
-        1. Initialize CTPP channel if not already open
-        2. Send open door command (0x1800) and confirmation (0x1820)
-        3. Send door-specific initialization
-        4. Repeat open door command and confirmation
-
-        This redundancy ensures reliability across different firmware versions.
-        """
-        # 1456S-style gateways bind door opening to the active peer/stream and
-        # report the door under `opendoor-actions` with action="peer". The
-        # legacy CTPP sequence sends fine but the door often doesn't physically
-        # open there — a TAP-framed sequence is required. Only triggers for the
-        # matching output-index; every other setup keeps the legacy path.
-        user_parameters = vip.get("user-parameters", {})
-        actions = user_parameters.get("opendoor-actions", [])
-        output_index = door_item.get("output-index")
-        peer_action = any(
-            isinstance(action, dict)
-            and action.get("action") == "peer"
-            and action.get("output-index") == output_index
-            for action in actions
-        )
-        if peer_action:
-            try:
-                await self._open_door_peer_tap(vip, door_item)
-                return
-            except Exception as err:  # noqa: BLE001
-                self.logger.warning(
-                    "Peer/TAP door sequence failed for door=%s; falling back to legacy: %s",
-                    door_item.get("name", "Unknown"),
-                    err,
-                )
-
-        # Initialize control channel if needed
-        if Channel.CTPP not in self.open_channels:
-            await self._open_door_init(vip)
-
-        channel = self.open_channels[Channel.CTPP]
-
-        # Helper function to create door command messages
-        def create_door_message(confirm: bool = False) -> bytes:
-            # Two message types: OPEN_DOOR (0x1800) and OPEN_DOOR_CONFIRM (0x1820)
-            # Both are required for the door to actually open
-            msg_type = (
-                MessageType.OPEN_DOOR_CONFIRM if confirm else MessageType.OPEN_DOOR
-            )
-            buffers = [
-                struct.pack("<H", msg_type),  # Message type
-                bytes([0x5C, 0x8B]),  # Fixed pattern (always present in door messages)
-                bytes([0x2C, 0x74, 0x00, 0x00]),  # Fixed pattern
-                bytes([0xFF, 0xFF, 0xFF, 0xFF]),  # Broadcast/wildcard pattern
-                # Apartment address + output index identifies the specific door/actuator
-                self._string_to_buffer(
-                    f"{vip['apt-address']}{door_item['output-index']}", True
-                ),
-                self._string_to_buffer(
-                    door_item["apt-address"], True
-                ),  # Door's apartment address
-                NULL,
-            ]
-            return self._create_binary_packet_from_buffers(channel.id, *buffers)
-
-        # First door command sequence
-        await self._write_packet(create_door_message(False))  # OPEN_DOOR
-        await self._write_packet(create_door_message(True))  # OPEN_DOOR_CONFIRM
-
-        # Send door-specific initialization
-        # This message has slightly different byte patterns than the channel init
-        buffers = [
-            bytes(
-                [0xC0, 0x18, 0x70, 0xAB]
-            ),  # Different from channel init (0x70 vs 0x5c)
-            bytes([0x29, 0x9F, 0x00, 0x0D]),  # Different pattern
-            bytes([0x00, 0x2D]),  # Different value
-            self._string_to_buffer(door_item["apt-address"], True),
-            NULL,
-            # Output index as 4-byte little-endian integer
-            # This identifies which relay/actuator to trigger
-            bytes([int(door_item["output-index"]), 0x00, 0x00, 0x00]),
-            bytes([0xFF, 0xFF, 0xFF, 0xFF]),  # Broadcast pattern
-            self._string_to_buffer(
-                f"{vip['apt-address']}{door_item['output-index']}", True
-            ),
-            self._string_to_buffer(door_item["apt-address"], True),
-            NULL,
-        ]
-        packet = self._create_binary_packet_from_buffers(channel.id, *buffers)
-        await self._write_packet(packet)
-
-        # Wait for initialization responses
-        # Like channel init, these may timeout but that's normal
-        try:
-            await asyncio.wait_for(self._read_response(), timeout=2.0)
-            await asyncio.wait_for(self._read_response(), timeout=2.0)
-        except TimeoutError:
-            self.logger.warning(
-                "Timeout waiting for door init responses - continuing anyway"
-            )
-
-        # Send final door command sequence
-        # This redundancy improves reliability - some devices need both sequences
-        await self._write_packet(create_door_message(False))  # OPEN_DOOR
-        await self._write_packet(create_door_message(True))  # OPEN_DOOR_CONFIRM
-
-        # Don't wait for final responses - the door actuator triggers immediately
-        # and the device may not send acknowledgments
-        self.logger.info(f"Door '{door_item.get('name', 'Unknown')}' open command sent")
-
-    async def list_actuators(self) -> list[dict]:
-        """List all available actuators (gates/barriers/relays)."""
-        config = await self.get_config("all")
-        if config and "vip" in config:
-            return (
-                config["vip"]
-                .get("user-parameters", {})
-                .get("actuator-address-book", [])
-            )
-        return []
-
-    async def open_actuator(self, vip: dict, actuator_item: dict):
-        """Trigger a ViP actuator (e.g. pedestrian gate, garage barrier).
-
-        Actuators use a DIFFERENT command sequence than opendoor entries
-        (ported from madchicken/comelit-client openActuator):
-        1. Open the CTPP control channel (shared with door opening)
-        2. Send the actuator-specific init message (0x45 0xbe family)
-        3. Send OPEN then CONFIRM actuator commands
-        """
-        # Initialise control channel if needed (same as door opening)
-        if Channel.CTPP not in self.open_channels:
-            await self._open_door_init(vip)
-
-        channel = self.open_channels[Channel.CTPP]
-
-        apt = vip["apt-address"]
-        out = actuator_item["output-index"]
-        act_apt = actuator_item["apt-address"]
-
-        # Actuator-specific initialisation message
-        init_buffers = [
-            bytes([0xC0, 0x18, 0x45, 0xBE]),  # actuator init (vs 0x5c/0x70 for doors)
-            bytes([0x8F, 0x5C, 0x00, 0x04]),
-            bytes([0x00, 0x20, 0xFF, 0x01]),
-            bytes([0xFF, 0xFF, 0xFF, 0xFF]),  # broadcast/wildcard
-            self._string_to_buffer(f"{apt}{out}", True),
-            self._string_to_buffer(f"{act_apt}", True),
-            NULL,
-        ]
-        await self._write_packet(
-            self._create_binary_packet_from_buffers(channel.id, *init_buffers)
-        )
-        # Init responses often timeout on some firmware - that's fine
-        try:
-            await asyncio.wait_for(self._read_response(), timeout=2.0)
-            await asyncio.wait_for(self._read_response(), timeout=2.0)
-        except TimeoutError:
-            self.logger.warning(
-                "Timeout waiting for actuator init responses - continuing anyway"
-            )
-
-        def create_actuator_message(confirm: bool = False) -> bytes:
-            # 0x00 = OPEN, 0x20 = CONFIRM (both required)
-            buffers = [
-                bytes([0x20 if confirm else 0x00, 0x18, 0x45, 0xBE]),
-                bytes([0x8F, 0x5C, 0x00, 0x04]),
-                bytes([0xFF, 0xFF, 0xFF, 0xFF]),
-                self._string_to_buffer(f"{apt}{out}", True),
-                self._string_to_buffer(f"{act_apt}", True),
-                NULL,
-            ]
-            return self._create_binary_packet_from_buffers(channel.id, *buffers)
-
-        await self._write_packet(create_actuator_message(False))  # OPEN
-        await self._write_packet(create_actuator_message(True))  # CONFIRM
-        self.logger.info(
-            f"Actuator '{actuator_item.get('name', 'Unknown')}' open command sent"
-        )
-
-
-# High-level convenience functions
-async def list_doors(host: str, token: str) -> list[dict[str, Any]]:
-    """List all available doors from a Comelit device"""
-    client = IconaBridgeClient(host)
-    try:
-        await client.connect()
-        auth_code = await client.authenticate(token)
-        if auth_code == 200:
-            return await client.list_doors()
-        else:
-            raise Exception(f"Authentication failed with code {auth_code}")
-    finally:
-        await client.shutdown()
-
-
-async def open_door(host: str, token: str, door_name: str) -> bool:
-    """Open a specific door by name"""
-    client = IconaBridgeClient(host)
-    try:
-        await client.connect()
-        auth_code = await client.authenticate(token)
-        if auth_code != 200:
-            raise Exception(f"Authentication failed with code {auth_code}")
-
-        # Get configuration
-        config = await client.get_config("all")
-        if not config or "vip" not in config:
-            raise Exception("Failed to get configuration")
-
-        vip = config["vip"]
-        doors = vip.get("user-parameters", {}).get("opendoor-address-book", [])
-
-        # Find the door by name
-        door = next((d for d in doors if d.get("name") == door_name), None)
-        if not door:
-            available = [d.get("name", "Unknown") for d in doors]
-            raise Exception(
-                f"Door '{door_name}' not found. Available: {', '.join(available)}"
-            )
-
-        # Open the door
-        await client.open_door(vip, door)
-        return True
-
-    finally:
-        await client.shutdown()
 
 
 def _channel_reply(body: bytes) -> dict | None:

@@ -265,7 +265,6 @@ ACTION_VIDEO_CONFIG = 0x001A
 ACTION_PEER = 0x0070  # "accept call" / peer (answer sequence msg 1)
 ACTION_CONFIG_ACK = 0x000E  # supplemental config ACK (answer sequence msg 2)
 ACTION_HANGUP = 0x002D  # '-' = hangup
-ACTION_DOOR_OPEN = 0x000D  # door open on active video CTPP channel (PCAP-verified)
 ACTION_CALL_ACCEPTED = 0x0002  # device→app on outbound; app→device on inbound answer
 ACTION_RTPC2_READY = 0x0003  # sent by app after RTPC2 opens on inbound answer (PCAP-verified)
 
@@ -600,47 +599,6 @@ def encode_call_accepted(caller: str, callee: str, timestamp: int) -> bytes:
         callee=callee,
         extra=b"\x00\x00",
     )
-
-
-def encode_door_open_during_video(
-    our_addr: str,
-    entrance_addr: str,
-    call_counter: int,
-    relay_index: int,
-    apt_addr: str | None = None,
-) -> bytes:
-    """Encode a door open command for use on an active video CTPP channel.
-
-    PCAP-verified (notification+opendoorwhilevideo.pcap, frames 450/850):
-
-      [LE16 0x1840] [LE32 counter] [BE16 0x000D] [BE16 0x002D]
-      [entrance_addr padded to 10] [LE32 relay_index] [4× 0xFF]
-      [our_addr padded to 10] [apt_addr padded to 10]
-
-    The trailing 10 bytes are `apt_addr` (the apartment address WITHOUT the
-    subaddress, e.g. "SB000006"), not entrance_addr. The earlier
-    `camera_feed_with_open_door_local.pcap` happened to have apt_addr equal
-    to entrance_addr, which masked this bug.
-
-    `apt_addr` is optional for backwards compatibility; if omitted it falls
-    back to entrance_addr (the previous, buggy behavior). Callers should
-    always pass it.
-    """
-    apt_addr = apt_addr if apt_addr is not None else entrance_addr
-    our_b = our_addr.encode("ascii").ljust(10, b"\x00")[:10]
-    entr_b = entrance_addr.encode("ascii").ljust(10, b"\x00")[:10]
-    apt_b = apt_addr.encode("ascii").ljust(10, b"\x00")[:10]
-    buf = bytearray()
-    buf += struct.pack("<H", 0x1840)
-    buf += struct.pack("<I", call_counter)
-    buf += struct.pack(">H", ACTION_DOOR_OPEN)
-    buf += struct.pack(">H", 0x002D)
-    buf += entr_b
-    buf += struct.pack("<I", relay_index)
-    buf += b"\xff\xff\xff\xff"
-    buf += our_b
-    buf += apt_b
-    return bytes(buf)
 
 
 def encode_hangup(

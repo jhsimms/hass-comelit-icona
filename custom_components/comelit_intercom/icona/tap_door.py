@@ -1,101 +1,63 @@
-"""Peer/TAP door-open frames (Comelit 1456S / 6741W ``opendoor-action: peer``).
-
-These are built as raw CTPP frame *bodies* so they can be sent over the
-coordinator's SHARED, already-registered CTPP channel via
-``IconaBridgeClient.send_binary()`` — instead of the legacy path, which opens a
-second, short-lived CTPP registration on the same ViP identity.
-
-On some firmware (notably the 6741W / MSVF, see issue #64) that ephemeral peer
-registration leaves stale device-side state: the first door open works, but
-every subsequent open is reset by the device (``[Errno 32] Broken pipe``) until
-the integration is reloaded. Reusing the one persistent CTPP registration
-avoids creating that transient state at all — the same one-CTPP-per-identity
-principle the shared-connection design is built on.
-
-The frame layout mirrors ``comelit_client._open_door_peer_tap`` /
-``_create_tap_packet`` exactly (verified against the 1456S in PR #52); only the
-transport differs (shared channel vs. a fresh connection).
-"""
-
-from __future__ import annotations
+"""TAP bodies for the held CTPP channel on MSVF monitors."""
 
 import struct
 
-# CTPP message opcodes (same values as comelit_client.MessageType).
-_OPEN_DOOR_INIT = 0x18C0
-_OPEN_DOOR = 0x1800
-_OPEN_DOOR_CONFIRM = 0x1820
+from .protocol import MessageType
 
+_HEADER = struct.Struct("<HI")
+_SIZE = struct.Struct(">H")
+_TRAILER = struct.Struct("<4s10s10s")
+_REGISTRATION = struct.Struct("<2sH10sHx")
+_REQUEST = struct.Struct("<2s10sB")
 
-def _addr10(addr: str) -> bytes:
-    """Encode a VIP address as the 10-byte null-padded form TAP frames use."""
-    raw = str(addr).encode("ascii", errors="strict")
-    if len(raw) > 10:
-        raise ValueError(f"VIP address too long: {addr!r}")
-    return raw.ljust(10, b"\x00")[:10]
+_REGISTER = bytes.fromhex("0040")
+_OPEN = bytes.fromhex("002d")
+_BROADCAST = bytes.fromhex("ffffffff")
+_LEASE = 0x0E10
+_ALIGNMENT = 4
+_CID_MASK = 0xFFFF
+_STAMP_MASK = 0xFFFFFFFF
 
-
-def _tap_body(opcode: int, token: bytes, payload: bytes, dst: str, src: str) -> bytes:
-    """Build a single TAP-framed CTPP body (no channel header — send_binary adds it)."""
-    if len(token) != 4:
-        raise ValueError("TAP token must be 4 bytes")
-    payload_len = len(payload)
-    pad = (4 - (payload_len % 4)) % 4
-
-    body = bytearray()
-    body += struct.pack("<H", int(opcode) & 0xFFFF)
-    body += token
-    body += (payload_len & 0x7FF).to_bytes(2, "big")
-    body += payload
-    if pad:
-        body += b"\x00" * pad
-    body += b"\xff\xff\xff\xff"
-    body += _addr10(dst)
-    body += _addr10(src)
-    return bytes(body)
+_REGISTER_STEP = 1
+_PAIR_STEP = 2
+_REQUEST_STEP = 3
 
 
 def build_peer_open_frames(
-    vip: dict, door_item: dict, start_token: int, reg_cid: int
-) -> tuple[bytes, list[bytes]]:
-    """Return ``(reg_frame, door_frames)`` TAP bodies for a peer/TAP door open.
+    home: str, sub: str, address: str, output: int, seed: int
+) -> tuple[bytes, tuple[bytes, ...]]:
+    """Preserve both captured pairs as part of the same TAP transaction."""
+    registration = _registration(home, sub, seed)
+    return registration, _pulse(home, address, output, seed)
 
-    Mirrors ``comelit_client._open_door_peer_tap`` step-for-step, minus the
-    channel open/close and connection setup — the caller sends these on an
-    existing CTPP channel. ``start_token`` seeds the monotonic TAP token and
-    ``reg_cid`` is the 16-bit registration correlation id (both supplied by the
-    caller so this module stays free of global/random state).
-    """
-    vip_base = str(vip["apt-address"])
-    apt_full = f"{vip_base}{vip.get('apt-subaddress', '')}"
-    door_addr = str(door_item["apt-address"])
-    output_index = int(door_item["output-index"])
-    dst_addr = f"{vip_base}{output_index}"
 
-    tok = start_token & 0xFFFFFFFF
+def _registration(home: str, sub: str, seed: int) -> bytes:
+    local = (home + sub).encode("ascii")
+    payload = _REGISTRATION.pack(_REGISTER, seed & _CID_MASK, local, _LEASE)
 
-    def next_tok() -> bytes:
-        nonlocal tok
-        tok = (tok + 1) & 0xFFFFFFFF
-        return struct.pack("<I", tok)
+    return _frame(MessageType.OPEN_DOOR_INIT, seed + _REGISTER_STEP, payload, local, home.encode("ascii"))
 
-    reg_payload = (
-        b"\x00\x40"
-        + struct.pack("<H", reg_cid & 0xFFFF)
-        + _addr10(apt_full)
-        + struct.pack("<H", 0x0E10)
-        + b"\x00"
+
+def _pulse(home: str, address: str, output: int, seed: int) -> tuple[bytes, ...]:
+    destination = f"{home}{output}".encode("ascii")
+    source = address.encode("ascii")
+
+    pair = (
+        _frame(MessageType.OPEN_DOOR, seed + _PAIR_STEP, b"", destination, source),
+        _frame(MessageType.OPEN_DOOR_CONFIRM, seed + _PAIR_STEP, b"", destination, source),
     )
-    reg_frame = _tap_body(_OPEN_DOOR_INIT, next_tok(), reg_payload, apt_full, vip_base)
 
-    op_payload = b"\x00\x2d" + _addr10(door_addr) + bytes([output_index])
-    token_door = next_tok()
-    token_init = next_tok()
-    door_frames = [
-        _tap_body(_OPEN_DOOR, token_door, b"", dst_addr, door_addr),
-        _tap_body(_OPEN_DOOR_CONFIRM, token_door, b"", dst_addr, door_addr),
-        _tap_body(_OPEN_DOOR_INIT, token_init, op_payload, dst_addr, door_addr),
-        _tap_body(_OPEN_DOOR, token_door, b"", dst_addr, door_addr),
-        _tap_body(_OPEN_DOOR_CONFIRM, token_door, b"", dst_addr, door_addr),
-    ]
-    return reg_frame, door_frames
+    request = _REQUEST.pack(_OPEN, source, output)
+    init = _frame(MessageType.OPEN_DOOR_INIT, seed + _REQUEST_STEP, request, destination, source)
+
+    return *pair, init, *pair
+
+
+def _frame(opcode: MessageType, stamp: int, payload: bytes, destination: bytes, source: bytes) -> bytes:
+    return (
+        _HEADER.pack(opcode, stamp & _STAMP_MASK)
+        + _SIZE.pack(len(payload))
+        + payload
+        + bytes(-len(payload) % _ALIGNMENT)
+        + _TRAILER.pack(_BROADCAST, destination, source)
+    )

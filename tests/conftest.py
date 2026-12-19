@@ -53,6 +53,7 @@ class Monitor:
         writer.transport.get_extra_info.return_value = None
         writer.is_closing.return_value = False
         writer.write.side_effect = lambda packet: self._receive(reader, packet)
+        self.writer = writer
 
         return reader, writer
 

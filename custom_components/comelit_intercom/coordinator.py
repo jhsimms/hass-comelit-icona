@@ -1,14 +1,4 @@
-"""DataUpdateCoordinator for Comelit.
-
-Owns the SINGLE shared, persistent, authenticated ICONA Bridge connection that
-is the one owner of the ViP CTPP registration. Both the doorbell event listener
-and the live-video session ATTACH to / REUSE this one connection's CTPP channel
-— never a second one. Two CTPP registrations on one ViP identity make the
-device drop video after ~3s, so this shared-connection design is load-bearing.
-
-Config, door and actuator operations still use short-lived connections via the
-legacy ``comelit_client`` (they don't hold CTPP, so they don't contend).
-"""
+"""Poll configuration and share one CTPP registration for events and commands."""
 
 from __future__ import annotations
 
@@ -16,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -36,12 +27,29 @@ from .const import (
     UPDATE_INTERVAL,
 )
 from .events import address_matches, signal_snapshot
-from .icona.channels import ChannelType
+from .icona.channels import Channel, ChannelType
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.ctpp import _VIP_ACK_TS_INCR, ctpp_init_sequence
+from .icona.exceptions import ComelitError
+from .opener import Command, Opener, Outcome, command_for, decide
 from .video_stream import ComelitStreamManager
 
+
+@dataclass(frozen=True)
+class _Press:
+    target: Opener
+    client: SharedIconaClient
+    channel: Channel
+    pressed: float
+    deadline: float
+
+
 _LOGGER = logging.getLogger(__name__)
+_COMMAND_SECONDS = 2.0
+_TAP_SETTLE_SECONDS = 0.20
+_CTPP = "CTPP"
+_STAMP_MASK = 0xFFFFFFFF
+
 
 # CTPP re-registration cadence. The panel silently expires our ring
 # registration if we don't periodically re-assert it — after which the socket
@@ -64,7 +72,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Class to manage fetching Comelit data."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=timedelta(seconds=UPDATE_INTERVAL))
+        super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=timedelta(seconds=UPDATE_INTERVAL))
         self.entry = entry
         self.host = entry.data[CONF_HOST]
         self.port = DEFAULT_PORT
@@ -75,7 +83,10 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.server_info: dict[str, Any] = {}
         self.events_manager = None
         self.stream = ComelitStreamManager(self)
+
         self._init_connection()
+        self._gate_channel: Channel | None = None
+        self._last_attempt: dict[Opener, float] = {}
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -95,6 +106,15 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             sw_version=self.server_info.get("version"),
             serial_number=self.server_info.get("serial-code"),
         )
+
+    async def async_open(self, target: Opener) -> Outcome:
+        """Submit one pulse on the registration that existed at press time."""
+        press = self._capture_press(target)
+
+        if press is None:
+            return Outcome.NOT_SENT
+
+        return await self._execute(press)
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
@@ -299,11 +319,14 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         apt = vip.get("apt-address", "")
         sub = vip.get("apt-subaddress", 0)
         our_addr = f"{apt}{sub}"
-        ctpp = await client.open_channel("CTPP", ChannelType.CTPP, extra_data=our_addr)
+
+        ctpp = await client.open_channel(_CTPP, ChannelType.CTPP, extra_data=our_addr)
         await client.open_channel("CSPB", ChannelType.CSPB)
-        ts = int(time.time()) & 0xFFFFFFFF
+
+        ts = int(time.time()) & _STAMP_MASK
         await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
         self._ctpp_init_ts = ts
+        self._gate_channel = ctpp
         _LOGGER.info("Shared CTPP opened for VIP events (%s, ts=0x%08X)", our_addr, ts)
         return ts
 
@@ -396,7 +419,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._shared_client is None:
             return
-        _LOGGER.debug("Shared connection lost — scheduling reconnect")
+
+        self._gate_channel = None
         self.hass.async_create_task(self._reconnect_shared())
 
     async def _reconnect_shared(self) -> None:
@@ -429,132 +453,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.events_manager.async_detach_local()
 
         await self._drop_shared()
-
-    def _is_peer_door(self, door: dict) -> bool:
-        """True if *door* uses the ``opendoor-action: peer`` (1456S/6741W TAP) path."""
-        up = (self.vip_config or {}).get("user-parameters", {})
-        oi = door.get("output-index")
-        return any(
-            isinstance(a, dict)
-            and a.get("action") == "peer"
-            and a.get("output-index") == oi
-            for a in up.get("opendoor-actions", [])
-        )
-
-    async def _open_peer_door_on_shared(self, door: dict) -> None:
-        """Run the peer/TAP door-open over the SHARED held CTPP (issue #64).
-
-        The legacy peer/TAP path opens a second, short-lived CTPP registration.
-        On the 6741W that ephemeral peer registration leaves stale device state
-        so only the first open works and the next is reset ([Errno 32] Broken
-        pipe) until a reload. Sending the identical TAP frames on the one
-        persistent CTPP the coordinator already holds avoids creating that
-        transient registration at all. The doorbell listener is paused for the
-        few frames (same as a video call borrowing CTPP) and resumed after.
-        """
-        from .icona.tap_door import build_peer_open_frames
-
-        client = self._shared_client
-        if client is None or not client.connected:
-            raise RuntimeError("shared connection not available")
-        ctpp = client.get_channel("CTPP")
-        if ctpp is None:
-            raise RuntimeError("shared CTPP channel not open")
-
-        seed = int(time.time()) & 0xFFFFFFFF
-        reg_frame, door_frames = build_peer_open_frames(
-            self.vip_config, door, start_token=seed, reg_cid=seed & 0xFFFF
-        )
-
-        async with self._ctpp_lock:
-            events = self.events_manager
-            if events is not None:
-                with contextlib.suppress(Exception):
-                    await events.async_pause_local()
-            try:
-                await client.send_binary(ctpp, reg_frame)
-                await asyncio.sleep(0.20)
-                for frame in door_frames:
-                    await client.send_binary(ctpp, frame)
-                await asyncio.sleep(1.0)
-                _LOGGER.info(
-                    "Peer/TAP door '%s' opened via shared CTPP", door.get("name")
-                )
-            finally:
-                if events is not None:
-                    with contextlib.suppress(Exception):
-                        await events.async_resume_local()
-
-    async def async_open_door(self, door_name: str) -> None:
-        """Open a specific door."""
-        # Find the door
-        doors = self.data.get("doors", [])
-        door = next((d for d in doors if d.get("name") == door_name), None)
-        if not door:
-            raise Exception(f"Door '{door_name}' not found")
-
-        # Peer/TAP doors (1456S/6741W): prefer the shared held CTPP so we don't
-        # open a second, short-lived CTPP registration (issue #64). Fall back to
-        # the legacy short-lived client if the shared connection isn't up or the
-        # shared attempt fails, so no device regresses.
-        if self._is_peer_door(door) and self._shared_client and self._shared_client.connected:
-            try:
-                await self._open_peer_door_on_shared(door)
-                return
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning(
-                    "Peer door '%s' via shared CTPP failed (%s) — falling back to "
-                    "short-lived client",
-                    door_name,
-                    err,
-                )
-
-        # Create a separate client instance for door operations
-        # to avoid interfering with the coordinator's update cycle
-        door_client = IconaBridgeClient(self.host, self.port)
-        try:
-            await door_client.connect()
-
-            # Authenticate
-            auth_code = await door_client.authenticate(self.token)
-            if auth_code != 200:
-                raise Exception(f"Authentication failed with code {auth_code}")
-
-            # Open the door
-            await door_client.open_door(self.vip_config, door)
-
-        except Exception as err:
-            _LOGGER.error("Error opening door %s: %s", door_name, err)
-            raise
-        finally:
-            # Always clean up the door client connection
-            await door_client.shutdown()
-
-    async def async_open_actuator(self, actuator_name: str) -> None:
-        """Trigger a specific actuator (gate/barrier)."""
-        # Separate client instance, like door operations
-        actuator_client = IconaBridgeClient(self.host, self.port)
-        try:
-            await actuator_client.connect()
-
-            auth_code = await actuator_client.authenticate(self.token)
-            if auth_code != 200:
-                raise Exception(f"Authentication failed with code {auth_code}")
-
-            actuators = self.data.get("actuators", [])
-            actuator = next(
-                (a for a in actuators if a.get("name") == actuator_name), None
-            )
-            if not actuator:
-                raise Exception(f"Actuator '{actuator_name}' not found")
-
-            await actuator_client.open_actuator(self.vip_config, actuator)
-
-        except Exception as err:
-            _LOGGER.error("Error opening actuator %s: %s", actuator_name, err)
-            raise
-        finally:
-            await actuator_client.shutdown()
 
     def _init_connection(self) -> None:
         self._shared_client: SharedIconaClient | None = None
@@ -590,6 +488,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     async def _drop_shared(self) -> None:
+        self._gate_channel = None
         client, self._shared_client = self._shared_client, None
 
         if client is not None:
@@ -609,3 +508,72 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await asyncio.sleep(backoff)
 
                 backoff = min(backoff * _BACKOFF_FACTOR, _RECONNECT_BACKOFF_MAX)
+
+    def _capture_press(self, target: Opener) -> _Press | None:
+        client = self._shared_client
+        channel = self._gate_channel
+
+        if client is None or channel is None or self.stream.session_active:
+            return None
+
+        now = self.hass.loop.time()
+
+        return _Press(target, client, channel, now, now + _COMMAND_SECONDS)
+
+    def _current(self, press: _Press) -> bool:
+        # Each connection creates a new channel object, even if the wire ID repeats.
+        return (
+            not self._shutdown
+            and not self._reconnecting
+            and self.last_update_success
+            and self._gate_channel is press.channel
+            and self._shared_client is press.client
+            and press.client.connected
+            and press.client.get_channel(_CTPP) is press.channel
+            and not self.stream.session_active
+            and self.hass.loop.time() < press.deadline
+        )
+
+    async def _execute(self, press: _Press) -> Outcome:
+        outcome = Outcome.NOT_SENT
+
+        try:
+            async with asyncio.timeout_at(press.deadline), self._ctpp_lock:
+                command = await self._prepare(press)
+
+                if isinstance(command, Outcome):
+                    return command
+
+                # write() can enqueue bytes before drain() fails.
+                outcome = Outcome.INDETERMINATE
+                await self._transmit(press, command)
+        except (OSError, ComelitError, RuntimeError):
+            return outcome
+
+        return outcome
+
+    async def _prepare(self, press: _Press) -> Command | Outcome:
+        if not self._current(press):
+            return Outcome.NOT_SENT
+
+        vip = self.vip_config
+        command = decide(press.pressed, self._last_attempt.get(press.target),
+                         command_for(vip, press.target, int(time.time())))
+
+        if isinstance(command, Outcome):
+            return command
+
+        if command.registration:
+            await press.client.send_binary(press.channel, command.registration)
+            await asyncio.sleep(_TAP_SETTLE_SECONDS)
+
+        return command if self._current(press) and vip is self.vip_config else Outcome.NOT_SENT
+
+    async def _transmit(self, press: _Press, command: Command) -> None:
+        self._last_attempt[press.target] = self.hass.loop.time()
+
+        for frame in command.frames:
+            if not self._current(press):
+                return
+
+            await press.client.send_binary(press.channel, frame)

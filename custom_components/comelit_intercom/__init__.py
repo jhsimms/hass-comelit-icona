@@ -23,7 +23,6 @@ PLATFORMS: list[Platform] = [
     Platform.BUTTON,
     Platform.CAMERA,
     Platform.EVENT,
-    Platform.LOCK,
     Platform.SENSOR,
 ]
 

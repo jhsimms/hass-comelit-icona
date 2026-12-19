@@ -22,7 +22,6 @@ from .protocol import (
     encode_call_accepted,
     encode_call_init,
     encode_call_response_ack,
-    encode_door_open_during_video,
     encode_rtpc2_ready,
     encode_rtpc_link,
     encode_video_config,
@@ -977,39 +976,6 @@ class VideoCallSession:
             pass
         except Exception:
             _LOGGER.debug("TCP inbound media router error", exc_info=True)
-
-    async def async_open_door_on_ctpp(
-        self,
-        our_addr: str,
-        entrance_addr: str,
-        relay_index: int,
-        apt_addr: str | None = None,
-    ) -> None:
-        """Open a door by sending 0x1840/0x000D on the active video CTPP channel.
-
-        PCAP-verified: the Android app sends this single message on the existing
-        video CTPP channel — no separate channel open, no 6-step sequence.
-        The device ACKs with 0x1800/0x0000 and the relay activates.
-        """
-        ctpp = self._client.get_channel("CTPP")
-        if ctpp is None or not self._active:
-            raise RuntimeError("No active video CTPP channel")
-        async with self._ctpp_lock:
-            self._call_counter += _CTR_INCR_BYTE4
-            payload = encode_door_open_during_video(
-                our_addr,
-                entrance_addr,
-                self._call_counter,
-                relay_index,
-                apt_addr=apt_addr,
-            )
-            await self._client.send_binary(ctpp, payload)
-        if is_verbose_logging():
-            _LOGGER.info(
-                "Door open sent on video CTPP (relay=%d, counter=0x%08X)",
-                relay_index,
-                self._call_counter,
-            )
 
     async def _auto_timeout_loop(self) -> None:
         """Automatically stop the session after VIDEO_SESSION_TIMEOUT."""
