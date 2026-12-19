@@ -18,7 +18,6 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .comelit_client import IconaBridgeClient
 from .const import (
     CONF_HOST,
     CONF_TOKEN,
@@ -26,8 +25,8 @@ from .const import (
     DOMAIN,
     UPDATE_INTERVAL,
 )
-from .icona.channels import Channel, ChannelType, ViperMessageId
-from .icona.client import IconaBridgeClient as SharedIconaClient
+from .icona.channels import Channel, ChannelType
+from .icona.client import IconaBridgeClient
 from .icona.ctpp import ctpp_init_sequence
 from .icona.exceptions import ComelitError
 from .icona.tap_door import STAMP_STRIDE
@@ -47,7 +46,7 @@ from .video_stream import ComelitStreamManager
 @dataclass(frozen=True)
 class _Press:
     target: Opener
-    client: SharedIconaClient
+    client: IconaBridgeClient
     channel: Channel
     pressed: float
     deadline: float
@@ -139,7 +138,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # --- shared connection lifecycle ----------------------------------------
 
     @property
-    def shared_client(self) -> SharedIconaClient | None:
+    def shared_client(self) -> IconaBridgeClient | None:
         """The single persistent authenticated ICONA client (CTPP owner)."""
         return self._shared_client
 
@@ -173,49 +172,34 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass.async_create_task(self._reconnect_shared())
 
     async def _connect_shared(self) -> None:
-        """(Re)establish the shared client, open CTPP+CSPB, run init."""
-        client = SharedIconaClient(self.host, self.port)
+        client = IconaBridgeClient(self.host, self.port)
         await client.connect()
+
         try:
             await self._authenticate(client)
-        except Exception:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+            await self._attach(client)
+        except BaseException:
+            await client.disconnect()
+
             raise
 
+    async def _attach(self, client: IconaBridgeClient) -> None:
         self._shared_client = client
         client.set_disconnect_callback(self._on_shared_disconnect)
 
-        # Open + initialise the single CTPP registration. Guarded by the CTPP
-        # lock so it can't race a video start.
         async with self._ctpp_lock:
             await self._open_ctpp_channels(client)
 
-        # Bring the doorbell listener up on the freshly opened CTPP.
         if self.events_manager is not None:
-            with contextlib.suppress(Exception):
-                await self.events_manager.async_attach_local()
+            await self.events_manager.async_attach_local()
 
-        # Keep the connection alive so it doesn't churn every idle cycle.
         self._start_keepalive()
 
-    async def _authenticate(self, client: SharedIconaClient) -> None:
-        ua = await client.open_channel("UAUT", ChannelType.UAUT)
-
-        resp = await client.send_json(
-            ua,
-            {
-                "message": "access",
-                "user-token": self.token,
-                "message-type": "request",
-                "message-id": ViperMessageId.UAUT,
-            },
-        )
-
-        if resp.get("response-code") != _GRANTED:
+    async def _authenticate(self, client: IconaBridgeClient) -> None:
+        if await client.authenticate(self.token) != _GRANTED:
             raise ConfigEntryAuthFailed("Shared client authentication failed")
 
-    async def _open_ctpp_channels(self, client: SharedIconaClient) -> int:
+    async def _open_ctpp_channels(self, client: IconaBridgeClient) -> int:
         """Open CTPP + CSPB and run the full CTPP init handshake.
 
         Stores the init_ts so the VIP listener derives matching ACK timestamps.
@@ -288,7 +272,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._on_shared_disconnect()
                 return
 
-    async def _reregister_ctpp(self, client: SharedIconaClient) -> None:
+    async def _reregister_ctpp(self, client: IconaBridgeClient) -> None:
         self._renewing = True
 
         try:
@@ -302,7 +286,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         finally:
             self._renewing = False
 
-    async def _renew(self, client: SharedIconaClient) -> None:
+    async def _renew(self, client: IconaBridgeClient) -> None:
         ctpp = client.get_channel(_CTPP)
 
         if ctpp is None:
@@ -346,7 +330,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._reconnecting = False
 
     def _init_connection(self) -> None:
-        self._shared_client: SharedIconaClient | None = None
+        self._shared_client: IconaBridgeClient | None = None
         self._ctpp_lock = asyncio.Lock()
         self._ctpp_init_ts = 0
         self._reconnecting = False
@@ -524,4 +508,4 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             return await self._load_config()
         finally:
-            await self.client.shutdown()
+            await self.client.disconnect()

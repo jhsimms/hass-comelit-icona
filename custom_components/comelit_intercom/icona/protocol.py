@@ -133,19 +133,6 @@ def encode_channel_close(sequence: int, server_channel_id: int = 0) -> bytes:
     return encode_header(len(body), server_channel_id) + bytes(body)
 
 
-def parse_command_response(body: bytes) -> tuple[int, int, int]:
-    """Parse a COMMAND response body.
-
-    Returns (message_type, sequence, server_channel_id).
-    """
-    msg_type = struct.unpack_from("<H", body, 0)[0]
-    seq = struct.unpack_from("<H", body, 2)[0]
-    server_channel_id = 0
-    if len(body) >= 10:
-        server_channel_id = struct.unpack_from("<H", body, 8)[0]
-    return msg_type, seq, server_channel_id
-
-
 def is_json_body(body: bytes) -> bool:
     """Check if a response body is JSON (starts with '{')."""
     return len(body) > 0 and body[0:1] == b"{"

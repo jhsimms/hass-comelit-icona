@@ -10,10 +10,9 @@ import pytest
 from conftest import HOST, PORT, TOKEN
 
 from custom_components.comelit_intercom import config_flow, diagnostics
-from custom_components.comelit_intercom.comelit_client import IconaBridgeClient
 from custom_components.comelit_intercom.icona import const
 from custom_components.comelit_intercom.icona.channels import ChannelType
-from custom_components.comelit_intercom.icona.client import IconaBridgeClient as Shared
+from custom_components.comelit_intercom.icona.client import IconaBridgeClient
 from custom_components.comelit_intercom.icona.models import DeviceConfig
 from custom_components.comelit_intercom.icona.video_call import (
     VideoCallError,
@@ -74,7 +73,7 @@ async def test_auth_logs(monitor, caplog, monkeypatch, shared: bool) -> None:
         client = IconaBridgeClient(HOST)
         await client.connect()
         await client.authenticate(TOKEN)
-        await client.shutdown()
+        await client.disconnect()
 
     assert any(TOKEN.encode() in packet for packet in monitor.frames)
 
@@ -116,7 +115,7 @@ def _flow() -> config_flow.ConfigFlow:
 
 
 async def _shared_auth() -> None:
-    client = Shared(HOST)
+    client = IconaBridgeClient(HOST)
     await client.connect()
 
     try:
@@ -127,7 +126,7 @@ async def _shared_auth() -> None:
 
 
 def _media_client() -> Mock:
-    client = Mock(spec=Shared, host=HOST, port=PORT)
+    client = Mock(spec=IconaBridgeClient, host=HOST, port=PORT)
     client.open_channel.return_value.open_response_body = _MEDIA_REPLY
     client.open_channel.return_value.server_channel_id = 1
     client.get_channel.return_value.server_channel_id = 1

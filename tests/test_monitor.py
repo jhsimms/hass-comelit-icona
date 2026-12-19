@@ -1,11 +1,10 @@
-"""Exercise both ICONA clients against the wire format in PROTOCOL.md §§1–7."""
+"""Exercise the ICONA client against the wire format in PROTOCOL.md §§1–7."""
 
 from conftest import HOST, TOKEN
 
-from custom_components.comelit_intercom.comelit_client import IconaBridgeClient
 from custom_components.comelit_intercom.icona.channels import ChannelType
 from custom_components.comelit_intercom.icona.client import (
-    IconaBridgeClient as SharedClient,
+    IconaBridgeClient,
 )
 from custom_components.comelit_intercom.icona.ctpp import ctpp_init_sequence
 
@@ -30,15 +29,15 @@ async def test_discovery(monitor) -> None:
         books = vip["user-parameters"]
         assert books["opendoor-address-book"][0]["apt-address"] == "SB100001"
         assert books["actuator-address-book"][0]["apt-address"] == "SBIO0255"
-        assert not client.open_channels
+        assert all(client.get_channel(kind.name) is None for kind in ChannelType)
         assert not monitor.control
     finally:
-        await client.shutdown()
+        await client.disconnect()
 
 
 async def test_registration(monitor) -> None:
     """Check both addresses because renewal and opening share opcodes."""
-    client = SharedClient(HOST)
+    client = IconaBridgeClient(HOST)
     await client.connect()
 
     try:
@@ -54,7 +53,7 @@ async def test_registration(monitor) -> None:
         await client.disconnect()
 
 
-async def _authenticate(client: SharedClient) -> None:
+async def _authenticate(client: IconaBridgeClient) -> None:
     auth = await client.open_channel("UAUT", ChannelType.UAUT)
     reply = await client.send_json(
         auth, {"message": "access", "user-token": TOKEN}

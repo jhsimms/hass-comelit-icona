@@ -20,7 +20,6 @@ _CLOSE = bytes.fromhex("ef01")
 _CLOSE_ACK = bytes.fromhex("ef01 0400 04000000 00000000")
 
 _REQUEST_OFFSET = 12
-_LEGACY_OPEN_LENGTH = 16
 _INIT = bytes.fromhex("c018")
 _FLAGS = slice(6, 10)
 _REGISTRATION = bytes.fromhex("0011 0040")
@@ -48,7 +47,8 @@ class Monitor:
         assert (host, port) == (HOST, PORT)
         self.connections += 1
 
-        reader = asyncio.StreamReader()
+        reader = self.reader = asyncio.StreamReader()
+
         writer = Mock(spec=asyncio.StreamWriter)
         writer.transport.get_extra_info.return_value = None
         writer.is_closing.return_value = False
@@ -56,6 +56,10 @@ class Monitor:
         self.writer = writer
 
         return reader, writer
+
+    def inject(self, body: bytes, channel: int = 0) -> None:
+        """Unsolicited events can arrive between unrelated channel replies."""
+        self.reader.feed_data(_HEADER.pack(_MAGIC, len(body), channel) + body)
 
     def _receive(self, reader: asyncio.StreamReader, packet: bytes) -> None:
         self.frames.append(packet)
@@ -117,9 +121,7 @@ def _is_control(body: bytes) -> bool:
 
 
 def _request_id(body: bytes) -> bytes:
-    # The config client adds a NUL after the channel name.
-    offset = _REQUEST_OFFSET + (len(body) == _LEGACY_OPEN_LENGTH)
-    return body[offset : offset + struct.calcsize("<H")]
+    return body[_REQUEST_OFFSET : _REQUEST_OFFSET + struct.calcsize("<H")]
 
 
 def _vip() -> dict:

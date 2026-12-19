@@ -21,12 +21,12 @@ from custom_components import comelit_intercom as integration
 from custom_components.comelit_intercom import (
     button,
     camera,
-    comelit_client,
     coordinator,
     entity,
     event,
     sensor,
 )
+from custom_components.comelit_intercom.icona import client as transport
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _RING = bytes.fromhex("c018 04030201 0028 5050 ffffffff") + b"SB100001\0SB0000011\0"
@@ -405,12 +405,12 @@ async def test_poll_reset(bridge, monitor, monkeypatch) -> None:
 
 async def test_poll_close(monitor, monkeypatch) -> None:
     """A peer can stop responding during cancellation cleanup."""
-    monkeypatch.setattr(comelit_client, "_CLOSE_SECONDS", _DEADLINE)
+    monkeypatch.setattr(transport, "_CLOSE_SECONDS", _DEADLINE)
 
-    client = comelit_client.IconaBridgeClient(HOST)
+    client = transport.IconaBridgeClient(HOST)
     await client.connect()
     monitor.writer.wait_closed.side_effect = asyncio.Event().wait
-    await asyncio.wait_for(client.shutdown(), _WAIT_LIMIT)
+    await asyncio.wait_for(client.disconnect(), _WAIT_LIMIT)
     monitor.writer.transport.abort.assert_called_once()
 
 

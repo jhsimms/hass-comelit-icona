@@ -16,7 +16,7 @@ depends on a logger API that this Core release removed.
 
 ## Code map
 
-- `config_flow.py` validates the host and token. `comelit_client.py`
+- `config_flow.py` validates the host and token. `icona/client.py`
   reads configuration over a separate connection.
 - `coordinator.py` manages the shared CTPP channel. Polling and registration
   must never actuate a relay.

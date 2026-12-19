@@ -16,7 +16,6 @@ from homeassistant.helpers.selector import (
 )
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
-from .comelit_client import IconaBridgeClient
 from .const import (
     CONF_ENABLE_AUDIO,
     CONF_ENABLE_NOTIFICATIONS,
@@ -25,6 +24,8 @@ from .const import (
     CONF_VERBOSE_LOGGING,
     DOMAIN,
 )
+from .icona.client import IconaBridgeClient
+from .icona.exceptions import ComelitError
 
 type _Step = Literal["user", "reauth_confirm", "reconfigure"]
 type _Error = Literal["invalid_auth", "cannot_connect"]
@@ -167,7 +168,7 @@ async def _validate(host: str | None, token: str) -> _Error | None:
     try:
         async with asyncio.timeout(_VALIDATION_SECONDS):
             return await _check_monitor(IconaBridgeClient(host), token)
-    except (OSError, EOFError, ValueError, RuntimeError):
+    except (ComelitError, OSError, EOFError, ValueError, RuntimeError):
         return "cannot_connect"
 
 
@@ -185,7 +186,7 @@ async def _check_monitor(client: IconaBridgeClient, token: str) -> _Error | None
 
         return None
     finally:
-        await client.shutdown()
+        await client.disconnect()
 
 
 def _options(fields: dict[str, Any]) -> dict[str, bool]:
