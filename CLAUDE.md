@@ -10,22 +10,24 @@ Run `uv run pytest` and `uv run ruff check` from the repository root.
 The tests use an in-memory monitor and synthetic credentials. Keep tests
 offline. Never exercise an opener against hardware during development.
 
-The Home Assistant tests use Core 2026.12 directly. They load the button
-and sensor platforms with temporary registries. The October test plugin
-depends on a logger API that this Core release removed.
+The Home Assistant tests use Core 2026.12 directly. They load the button,
+sensor, binary sensor and event platforms with temporary registries.
+The October test plugin depends on a logger API that this Core release removed.
 
 ## Code map
 
-- `config_flow.py` validates the host and token. `icona/client.py`
-  reads configuration over a separate connection.
+- `config_flow.py` checks the token and binds the entry to the serial
+  number or MAC address from `server-info`.
+- `icona/client.py` handles framing and channel IDs on both sockets.
+  Polls use their own connection.
 - `coordinator.py` manages the shared CTPP channel. Polling and registration
   must never actuate a relay.
 - `opener.py` checks the relay identity and peer mapping.
   `icona/tap_door.py` builds the command.
 - `button.py` reports submission or raises a translated error.
   `sensor.py` exposes the last outcome.
-- `icona/vip_listener.py` identifies calls by prefix and action.
-  `events.py` forwards them without starting video.
+- `icona/vip_listener.py` reads CTPP during renewal and checks origin tags.
+- `events.py` forwards calls without starting video.
 
 Keep the original deadline while waiting for the lock. Drop a queued press
 if the connection changes. Never retry a partial write.

@@ -15,6 +15,13 @@ The monitor receives the token in plaintext over TCP port 64100. Reserve its
 address and isolate the connection from untrusted clients. Home Assistant stores
 the token in its configuration. Protect your backups.
 
+Setup requires an apartment address, a subaddress and a hardware ID.
+The integration uses the monitor’s serial number when available and falls
+back to its MAC address. If the host changes, choose **Reconfigure** and
+enter the new host and the token. Home Assistant keeps the same entities
+and rejects a different monitor. Check the host first. The monitor receives
+the token before it reports its ID.
+
 ## Gate buttons
 
 Use **Open Gate** to request a pulse. Each button identifies an output by
@@ -30,8 +37,8 @@ automatic retries.
 The integration attempts one sequence per press. A request expires after
 two seconds, including time waiting for registration renewal. A press can
 wait for a short renewal to finish. A longer renewal
-can block a press. The integration also refuses presses during video and
-suppresses repeat presses of the same output for three seconds.
+can block a press. The integration suppresses repeat presses of the same
+output for three seconds.
 
 Find **Last gate command** under Diagnostics. The sensor shows the most
 recent result since setup. Its states are `submitted`, `partial`, `not_sent` and `rejected`.
@@ -46,7 +53,19 @@ A duplicate raises a service error with reason `duplicate_suppressed`.
 The local listener sends `comelit_intercom_doorbell` events. A ring leaves
 the channel free for a gate press from a notification. It never starts a
 video preview. Home Assistant leaves the camera platform unloaded.
-If the local connection drops, the listener can miss calls.
+Trigger automations on `event_type` equal to `ring`. An unanswered call
+can also produce `missed_call`. A missed call leaves the count, time and
+ringing indicator unchanged. The listener suppresses repeat events from the same
+caller for eight seconds, even across a reconnect.
+
+**Connectivity** tracks the local call registration. The integration renews
+it every two minutes and reconnects if confirmation fails. Calls can go
+missing during an outage. The separate five-minute configuration poll
+can still succeed during that time.
+
+Under **Configure**, each monitor has its own switches for local doorbell
+events and debug logging of registration changes. Saving reloads that
+entry. Turning off events keeps the registration active for gate presses.
 
 ## Credits
 

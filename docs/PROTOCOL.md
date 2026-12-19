@@ -9,6 +9,10 @@ the community 6701W notes (antoiba86) where behaviour differs.
 > maintainable and portable across firmware; see "Firmware differences" for why
 > a heavy protocol-abstraction layer is **not** needed.
 
+The captures below describe the 6701W, 6741W, 6742W and the upstream app.
+This fork uses an existing token. Activation, cloud push, face recognition
+and media are outside its active paths.
+
 ## 1. Framing
 
 Every message is an 8-byte header + body:
@@ -63,6 +67,11 @@ On `UAUT`: `{"message":"access","user-token":"<32hex>","message-type":"request",
 On `UCFG`: `{"message":"get-configuration","addressbooks":"all","message-type":"request","message-id":3}`.
 Returns `vip.apt-address`, `vip.apt-subaddress` (per identity!), and
 `vip.user-parameters.{entrance,actuator,opendoor,rtsp-camera}-address-book`.
+
+The fork reads `server-info` over `INFO` after authentication. It prefers
+`serial-code` and falls back to `mac-address` or `mac`. Recheck these keys
+on the EX-7000HW. The hardware ID keeps Home Assistant entries stable
+across address changes. The client sends the token in plaintext.
 
 ## 5. Activation — minting a dedicated token (no admin auth)
 
@@ -141,6 +150,21 @@ prefix / either-direction suffix (`address_matches`).
 > held by the physical monitor, so a duplicate registration is kicked. Use a
 > dedicated app-class identity (see §5). The official app registers then closes
 > and relies on push — an always-on HA client instead *holds* the registration.
+
+### Registration checks in this fork
+
+One reader handles calls and renewal traffic throughout the connection.
+The fork allows five seconds for a matching `0x1800/0x0000` reply, a
+subsequent `0x1860/0x0010` renewal and the two outbound ACKs. On failure
+it closes the connection and registers again. A renewal can carry a
+different address from the configuration. Use the repeated full address
+and the base address that appears once in that frame.
+
+The offline monitor tests cover two possible reply stamps for an init
+with bytes `04 03 02 01`. One echoes the stamp. The other returns
+`84 03 01 02`, following the direction bit and sequence swap in §10.5.
+Confirm the stamp, renewal order and ACK increment with an EX-7000HW
+capture. Registration alone says nothing about a gate command.
 
 ## 8. Cloud push events (fallback)
 
@@ -340,6 +364,10 @@ For future video work, commit `32b682a` contains
 `VideoCallSession.async_open_door_on_ctpp` in `icona/video_call.py`.
 Both paths are relative to `custom_components/comelit_intercom`. Gate
 commands stay disabled during video until a capture validates that path.
+
+The camera platform stays unloaded. Before restoring it, replace the old
+stream manager’s pause and resume calls. The shared CTPP reader now owns
+the channel continuously, including during renewal.
 
 ### Inbound answer history
 
