@@ -4,8 +4,13 @@ import pytest
 
 from custom_components.comelit_intercom.opener import (
     DUPLICATE_SECONDS,
+    Address,
     Kind,
+    NotSentReason,
     Outcome,
+    OutputIndex,
+    Rejection,
+    Status,
     command_for,
     decide,
     openers,
@@ -37,16 +42,6 @@ _TAP_REQUEST = (
     + _TAP_TRAILER
 )
 
-_LEGACY_OPEN = bytes.fromhex("0018 5c8b 2c74 0000") + _TAP_TRAILER
-_LEGACY_CONFIRM = b"\x20" + _LEGACY_OPEN[1:]
-_LEGACY_REQUEST = bytes.fromhex("c018 70ab 299f 000d 002d") + _TAP_REQUEST[10:]
-
-_ACTUATOR_TRAILER = bytes.fromhex("ffffffff") + b"SB0000011\0SBIO0255\0\0"
-_ACTUATOR_INIT = bytes.fromhex("c018 45be 8f5c 0004 0020 ff01") + _ACTUATOR_TRAILER
-_ACTUATOR_OPEN = bytes.fromhex("0018 45be 8f5c 0004") + _ACTUATOR_TRAILER
-_ACTUATOR_CONFIRM = b"\x20" + _ACTUATOR_OPEN[1:]
-
-
 def test_tap() -> None:
     """A TAP request needs two pairs with the same transaction stamp."""
     command = _command(_vip(), Kind.DOOR)
@@ -59,16 +54,24 @@ def test_legacy() -> None:
     vip = _vip()
     vip["user-parameters"]["opendoor-actions"][0]["apt-address"] = "SB100002"
 
-    command = _command(vip, Kind.DOOR)
-    assert command.registration is None
-    assert command.frames == (_LEGACY_OPEN, _LEGACY_CONFIRM, _LEGACY_REQUEST, _LEGACY_OPEN, _LEGACY_CONFIRM)
+    assert _command(vip, Kind.DOOR) == Outcome(Status.REJECTED, Rejection.UNSUPPORTED)
 
 
 def test_actuator() -> None:
-    """The same output index on an actuator requires the 45 BE variant."""
-    command = _command(_vip(), Kind.ACTUATOR)
-    assert command.registration is None
-    assert command.frames == (_ACTUATOR_INIT, _ACTUATOR_OPEN, _ACTUATOR_CONFIRM)
+    """A matching index cannot prove an actuator supports TAP."""
+    assert _command(_vip(), Kind.ACTUATOR) == Outcome(Status.REJECTED, Rejection.UNSUPPORTED)
+
+
+@pytest.mark.parametrize("value", _INVALID_ADDRESSES)
+def test_address_constructor(value: object) -> None:
+    """Address book validation must also apply to direct construction."""
+    assert Address(value) is None
+
+
+@pytest.mark.parametrize("value", _INVALID_OUTPUTS)
+def test_output_constructor(value: object) -> None:
+    """Lossy conversion could select a different output."""
+    assert OutputIndex(value) is None
 
 
 @pytest.mark.parametrize("output", _INVALID_OUTPUTS)
@@ -92,16 +95,15 @@ def test_duplicate_identity() -> None:
     vip = _vip()
     target = next(iter(openers(vip)))
     vip["user-parameters"]["opendoor-address-book"].append({"apt-address": _GATE, "output-index": "1"})
-    assert command_for(vip, target, _SEED) is None
+    assert command_for(vip, target, _SEED) == Outcome(Status.REJECTED, Rejection.INVALID)
 
 
 def test_decision() -> None:
     """A duplicate expires at the boundary even when the outcome was uncertain."""
     command = _command(_vip(), Kind.DOOR)
     assert decide(0, None, command) == command
-    assert decide(0, 0, command) == Outcome.NOT_SENT
+    assert decide(0, 0, command) == Outcome(Status.NOT_SENT, NotSentReason.DUPLICATE)
     assert decide(DUPLICATE_SECONDS, 0, command) == command
-    assert decide(0, None, None) == Outcome.REJECTED
 
 
 def _command(vip: dict, kind: Kind):

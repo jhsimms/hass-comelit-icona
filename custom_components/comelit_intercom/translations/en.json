@@ -63,17 +63,53 @@
       "answer": {
         "name": "Answer doorbell"
       }
+    },
+    "sensor": {
+      "gate_outcome": {
+        "name": "Last gate command",
+        "state": {
+          "not_sent": "Not sent",
+          "submitted": "Submitted",
+          "acknowledged": "Acknowledged",
+          "partial": "Partially sent",
+          "rejected": "Rejected"
+        }
+      }
     }
   },
   "exceptions": {
-    "not_sent": {
-      "message": "The monitor was unavailable, the request expired, or a duplicate press was suppressed. No pulse was sent."
+    "partial_write": {
+      "message": "Only {written} of {total} frames completed. The gate may have moved. Check the gate before pressing again."
     },
-    "rejected": {
+    "invalid_mapping": {
       "message": "The relay mapping is missing or ambiguous. Check the address book."
     },
-    "indeterminate": {
-      "message": "The gate may have moved. The monitor did not confirm the command. Check the gate before pressing again."
+    "unsupported_target": {
+      "message": "This relay has no supported peer door mapping. No command was sent."
+    },
+    "duplicate_suppressed": {
+      "message": "A recent press already requested this gate. The duplicate press was ignored."
+    },
+    "disconnected": {
+      "message": "The monitor is disconnected. No command was sent."
+    },
+    "connection_changed": {
+      "message": "The monitor connection changed while waiting. The request was dropped."
+    },
+    "expired": {
+      "message": "The gate request expired before submission."
+    },
+    "busy_video": {
+      "message": "Video is using the monitor connection. No command was sent."
+    },
+    "busy_keepalive": {
+      "message": "The monitor was still renewing its registration when the gate request expired."
+    },
+    "transport_error": {
+      "message": "The monitor connection failed during registration. No pulse was requested."
+    },
+    "book_changed": {
+      "message": "The address book changed during registration. The gate request was dropped."
     }
   }
 }

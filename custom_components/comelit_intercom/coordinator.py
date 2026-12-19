@@ -7,7 +7,7 @@ import contextlib
 import logging
 import time
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -31,7 +31,16 @@ from .icona.channels import Channel, ChannelType, ViperMessageId
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.ctpp import _VIP_ACK_TS_INCR, ctpp_init_sequence
 from .icona.exceptions import ComelitError
-from .opener import Command, Opener, Outcome, command_for, decide
+from .opener import (
+    Command,
+    NotSentReason,
+    Opener,
+    Outcome,
+    Status,
+    command_for,
+    decide,
+    delivery,
+)
 from .video_stream import ComelitStreamManager
 
 
@@ -45,6 +54,7 @@ class _Press:
 
 
 _LOGGER = logging.getLogger(__name__)
+_REGISTRATION_FRAMES = 1
 _COMMAND_SECONDS = 2.0
 _POLL_SECONDS = 20.0
 _TAP_SETTLE_SECONDS = 0.20
@@ -86,8 +96,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.stream = ComelitStreamManager(self)
 
         self._init_connection()
-        self._gate_channel: Channel | None = None
-        self._last_attempt: dict[Opener, float] = {}
+        self._init_gate()
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -121,12 +130,12 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_open(self, target: Opener) -> Outcome:
         """Submit one pulse on the registration that existed at press time."""
-        press = self._capture_press(target)
+        outcome = await self._request(target)
+        self.last_outcome = outcome
+        self.last_outcome_at = datetime.now(UTC)
+        self.async_update_listeners()
 
-        if press is None:
-            return Outcome.NOT_SENT
-
-        return await self._execute(press)
+        return outcome
 
     # --- shared connection lifecycle ----------------------------------------
 
@@ -370,39 +379,30 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
 
     async def _reregister_ctpp(self, client: SharedIconaClient) -> None:
-        """Re-assert the CTPP ring registration in place (no TCP churn).
+        self._renewing = True
 
-        Runs the same CTPP init handshake a fresh reconnect does — the only
-        thing empirically observed to refresh the panel's ring registration —
-        but on the existing authenticated connection and channel. To avoid the
-        VIP listener's read loop stealing the init responses off the shared CTPP
-        response queue, the listener is briefly detached for the handshake and
-        re-attached on the freshly re-registered channel (with the new init_ts,
-        from which it derives its renewal-ACK timestamps).
-
-        Must be called holding ``_ctpp_lock`` so it can't race a video start.
-        """
-        ctpp = client.get_channel("CTPP")
-        if ctpp is None:
-            raise RuntimeError("CTPP channel gone — cannot re-register")
-        vip = self.vip_config or {}
-        apt = vip.get("apt-address", "")
-        sub = vip.get("apt-subaddress", 0)
-        our_addr = f"{apt}{sub}"
-
-        # Detach the listener so ctpp_init_sequence owns the CTPP response queue
-        # for the handshake (the init responses must not be processed as events).
-        if self.events_manager is not None:
-            with contextlib.suppress(Exception):
+        try:
+            if self.events_manager is not None:
                 await self.events_manager.async_detach_local()
 
-        ts = int(time.time()) & 0xFFFFFFFF
-        await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
-        self._ctpp_init_ts = ts
+            await self._renew(client)
 
-        # Re-attach on the freshly re-registered CTPP (uses the new init_ts).
-        if self.events_manager is not None:
-            await self.events_manager.async_attach_local()
+            if self.events_manager is not None:
+                await self.events_manager.async_attach_local()
+        finally:
+            self._renewing = False
+
+    async def _renew(self, client: SharedIconaClient) -> None:
+        ctpp = client.get_channel(_CTPP)
+
+        if ctpp is None:
+            raise RuntimeError("Cannot renew a closed CTPP channel")
+
+        apt = self.vip_config.get("apt-address", "")
+        sub = self.vip_config.get("apt-subaddress", 0)
+        ts = int(time.time()) & _STAMP_MASK
+        await ctpp_init_sequence(client, ctpp, apt, sub, f"{apt}{sub}", ts)
+        self._ctpp_init_ts = ts
 
     def _on_shared_disconnect(self) -> None:
         """Called by the shared client when its TCP connection drops.
@@ -490,74 +490,105 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
                 backoff = min(backoff * _BACKOFF_FACTOR, _RECONNECT_BACKOFF_MAX)
 
-    def _capture_press(self, target: Opener) -> _Press | None:
+    def _init_gate(self) -> None:
+        self.last_outcome: Outcome | None = None
+        self.last_outcome_at: datetime | None = None
+        self._gate_channel: Channel | None = None
+        self._last_attempt: dict[Opener, float] = {}
+        self._renewing = False
+
+    async def _request(self, target: Opener) -> Outcome:
         client = self._shared_client
         channel = self._gate_channel
 
-        if client is None or channel is None or self.stream.session_active:
-            return None
+        if client is None or channel is None or not client.connected:
+            return Outcome(Status.NOT_SENT, NotSentReason.DISCONNECTED)
+
+        if self.stream.session_active:
+            return Outcome(Status.NOT_SENT, NotSentReason.BUSY_VIDEO)
 
         now = self.hass.loop.time()
 
-        return _Press(target, client, channel, now, now + _COMMAND_SECONDS)
+        return await self._execute(_Press(target, client, channel, now, now + _COMMAND_SECONDS))
 
-    def _current(self, press: _Press) -> bool:
-        # Each connection creates a new channel object, even if the wire ID repeats.
-        return (
-            not self._shutdown
-            and not self._reconnecting
-            and self.last_update_success
-            and self._gate_channel is press.channel
-            and self._shared_client is press.client
-            and press.client.connected
-            and press.client.get_channel(_CTPP) is press.channel
-            and not self.stream.session_active
-            and self.hass.loop.time() < press.deadline
-        )
+    def _blocked(self, press: _Press) -> NotSentReason | None:
+        if self._shutdown or not press.client.connected:
+            return NotSentReason.DISCONNECTED
+
+        if self._reconnecting or self._shared_client is not press.client:
+            return NotSentReason.CONNECTION_CHANGED
+
+        # A new channel can reuse the wire ID of a disconnected generation.
+        if self._gate_channel is not press.channel or press.client.get_channel(_CTPP) is not press.channel:
+            return NotSentReason.CONNECTION_CHANGED
+
+        if self.stream.session_active:
+            return NotSentReason.BUSY_VIDEO
+
+        return NotSentReason.EXPIRED if self.hass.loop.time() >= press.deadline else None
 
     async def _execute(self, press: _Press) -> Outcome:
-        outcome = Outcome.NOT_SENT
+        try:
+            async with asyncio.timeout_at(press.deadline):
+                await self._ctpp_lock.acquire()
+        except TimeoutError:
+            reason = NotSentReason.BUSY_KEEPALIVE if self._renewing else NotSentReason.EXPIRED
+            return Outcome(Status.NOT_SENT, reason)
 
         try:
-            async with asyncio.timeout_at(press.deadline), self._ctpp_lock:
-                command = await self._prepare(press)
+            return await self._locked(press)
+        finally:
+            self._ctpp_lock.release()
 
-                if isinstance(command, Outcome):
-                    return command
+    async def _locked(self, press: _Press) -> Outcome:
+        if reason := self._blocked(press):
+            return Outcome(Status.NOT_SENT, reason)
 
-                # write() can enqueue bytes before drain() fails.
-                outcome = Outcome.INDETERMINATE
-                await self._transmit(press, command)
-        except (OSError, ComelitError, RuntimeError):
-            return outcome
-
-        return outcome
-
-    async def _prepare(self, press: _Press) -> Command | Outcome:
-        if not self._current(press):
-            return Outcome.NOT_SENT
-
-        vip = self.vip_config
-        command = decide(press.pressed, self._last_attempt.get(press.target),
-                         command_for(vip, press.target, int(time.time())))
+        planned = command_for(self.vip_config, press.target, int(time.time()))
+        command = decide(press.pressed, self._last_attempt.get(press.target), planned)
 
         if isinstance(command, Outcome):
             return command
 
-        if command.registration:
-            await press.client.send_binary(press.channel, command.registration)
+        return await self._transmit(press, command)
+
+    async def _transmit(self, press: _Press, command: Command) -> Outcome:
+        frames = (command.registration, *command.frames)
+        written = 0
+
+        try:
+            async with asyncio.timeout_at(press.deadline):
+                book = self.vip_config
+
+                for frame in frames:
+                    if reason := await self._write(press, frame, written, book):
+                        return delivery(written, len(frames), reason)
+
+                    written += 1
+        except TimeoutError:
+            return delivery(written, len(frames), NotSentReason.EXPIRED)
+        except (OSError, ComelitError, RuntimeError):
+            return delivery(written, len(frames), NotSentReason.TRANSPORT)
+
+        return delivery(written, len(frames))
+
+    async def _write(self, press: _Press, frame: bytes, written: int, book: dict) -> NotSentReason | None:
+        if written == _REGISTRATION_FRAMES:
             await asyncio.sleep(_TAP_SETTLE_SECONDS)
 
-        return command if self._current(press) and vip is self.vip_config else Outcome.NOT_SENT
+        if reason := self._blocked(press):
+            return reason
 
-    async def _transmit(self, press: _Press, command: Command) -> None:
-        self._last_attempt[press.target] = self.hass.loop.time()
+        if book is not self.vip_config:
+            return NotSentReason.BOOK_CHANGED
 
-        for frame in command.frames:
-            if not self._current(press):
-                return
+        if written == _REGISTRATION_FRAMES:
+            # Even a failed drain can leave a pulse in flight.
+            self._last_attempt[press.target] = self.hass.loop.time()
 
-            await press.client.send_binary(press.channel, frame)
+        await press.client.send_binary(press.channel, frame)
+
+        return None
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:

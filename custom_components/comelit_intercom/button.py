@@ -1,6 +1,9 @@
 """Momentary actions for the local monitor."""
 
+import logging
+
 from homeassistant.components.button import ButtonEntity
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -9,7 +12,9 @@ from . import ComelitConfigEntry
 from .const import DOMAIN
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .opener import Opener, Outcome, openers
+from .opener import Opener, Outcome, Status, openers
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -35,15 +40,18 @@ class OpenButton(ComelitEntity, ButtonEntity):
 
     @property
     def available(self) -> bool:
-        """A renamed relay remains valid while a missing or ambiguous one does not."""
-        return super().available and self._target in openers(self.coordinator.vip_config)
+        """Keep presses routable so a failed poll cannot silence service errors."""
+        return self.coordinator.entry.state is ConfigEntryState.LOADED
 
     async def async_press(self) -> None:
-        """Report uncertainty so automations cannot mistake submission for success."""
+        """Let automations continue after submission without claiming the gate moved."""
         outcome = await self.coordinator.async_open(self._target)
 
-        if outcome is not Outcome.ACKNOWLEDGED:
-            raise HomeAssistantError(translation_domain=DOMAIN, translation_key=outcome.value)
+        if outcome.status in (Status.SUBMITTED, Status.ACKNOWLEDGED):
+            _LOGGER.info("Gate command submitted (%d/%d frames)", outcome.frames_written, outcome.frames_total)
+            return
+
+        raise _failure(outcome)
 
 
 class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
@@ -66,3 +74,16 @@ def _buttons(coordinator: ComelitDataUpdateCoordinator) -> list[OpenButton]:
 
 def _identifier(coordinator: ComelitDataUpdateCoordinator, target: Opener) -> str:
     return f"{coordinator.entry.unique_id}_{target.kind}_{target.address}_{target.output}"
+
+
+def _failure(outcome: Outcome) -> HomeAssistantError:
+    if outcome.status is Status.PARTIAL:
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="partial_write",
+            translation_placeholders={"written": str(outcome.frames_written), "total": str(outcome.frames_total)},
+        )
+
+    assert outcome.reason is not None
+
+    return HomeAssistantError(translation_domain=DOMAIN, translation_key=outcome.reason.value)

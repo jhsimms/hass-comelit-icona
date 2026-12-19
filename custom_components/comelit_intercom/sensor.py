@@ -11,7 +11,7 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
@@ -19,7 +19,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .coordinator import ComelitDataUpdateCoordinator
+from .entity import ComelitEntity
 from .events import SOURCE_NONE, signal_doorbell, signal_source
+from .opener import Status
 
 
 async def async_setup_entry(
@@ -29,15 +31,53 @@ async def async_setup_entry(
 ) -> None:
     """Set up Comelit sensors."""
     coordinator: ComelitDataUpdateCoordinator = entry.runtime_data
-    if coordinator.events_manager is None:
-        return
-    async_add_entities(
-        [
-            ComelitLastRingSensor(coordinator),
-            ComelitRingCountSensor(coordinator),
-            ComelitEventsSourceSensor(coordinator),
-        ]
-    )
+    entities: list[SensorEntity] = [GateOutcomeSensor(coordinator)]
+
+    if coordinator.events_manager is not None:
+        entities.extend((ComelitLastRingSensor(coordinator), ComelitRingCountSensor(coordinator),
+                         ComelitEventsSourceSensor(coordinator)))
+
+    async_add_entities(entities)
+
+
+class GateOutcomeSensor(ComelitEntity, SensorEntity):
+    """Expose command delivery to automations independently of ring subscriptions."""
+
+    def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry.unique_id}_gate_outcome"
+
+    _attr_translation_key = "gate_outcome"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [status.value for status in Status]
+
+    @property
+    def available(self) -> bool:
+        """Keep the last command visible across poll failures."""
+        return self.coordinator.entry.state is ConfigEntryState.LOADED
+
+    @property
+    def native_value(self) -> str | None:
+        """Leave the state unknown until the first press."""
+        outcome = self.coordinator.last_outcome
+        return outcome.status.value if outcome else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Let automations distinguish stale results and incomplete transfers."""
+        outcome = self.coordinator.last_outcome
+        timestamp = self.coordinator.last_outcome_at
+
+        if outcome is None or timestamp is None:
+            return {}
+
+        return {
+            "reason": outcome.reason.value if outcome.reason else None,
+            "timestamp": timestamp.isoformat(),
+            "frames_written": outcome.frames_written,
+            "frames_total": outcome.frames_total,
+        }
 
 
 class ComelitLastRingSensor(RestoreSensor):

@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -16,11 +18,18 @@ from homeassistant.exceptions import (
 )
 
 from custom_components import comelit_intercom as integration
-from custom_components.comelit_intercom import button, comelit_client, coordinator
+from custom_components.comelit_intercom import (
+    button,
+    comelit_client,
+    coordinator,
+    sensor,
+)
 
 _TRANSLATIONS = Path(integration.__file__).parent / "translations" / "en.json"
 _FIRST = "SB100001"
 _SECOND = "SB100002"
+_TAP_COUNT = 6
+_DRAINED_BEFORE_RESET = 4
 _PREVIOUS = -2
 _TARGET = bytes.fromhex("000d 002d")
 _FLAGS = slice(6, 10)
@@ -58,9 +67,9 @@ async def test_changed_address_book(bridge, monitor) -> None:
     original = await _entity(bridge, _FIRST)
     monitor.vip["user-parameters"]["opendoor-address-book"] = [_door(_SECOND)]
     await bridge.async_refresh()
-    assert await _press(original) == "rejected"
+    assert await _press(original) == "invalid_mapping"
     assert not _targets(monitor)
-    assert not original.available
+    assert original.available
 
 
 async def test_reset(bridge, monitor) -> None:
@@ -68,17 +77,23 @@ async def test_reset(bridge, monitor) -> None:
     connections = monitor.connections
     monitor.writer.drain.side_effect = lambda: _reset_after_request(monitor)
 
-    assert await _press(await _entity(bridge, _FIRST)) == "indeterminate"
+    assert await _press(await _entity(bridge, _FIRST)) == "partial_write"
+    assert bridge.last_outcome.frames_written == _DRAINED_BEFORE_RESET
+    assert bridge.last_outcome.frames_total == _TAP_COUNT
     assert [body[_OP] for body in _relay_frames(monitor, _FIRST)] == _INTERRUPTED_OPS
     assert _targets(monitor) == [_FIRST]
     assert monitor.connections == connections
 
 
-async def test_silent_monitor(bridge, monitor) -> None:
+async def test_silent_monitor(bridge, monitor, caplog) -> None:
     """A successful drain cannot confirm relay movement."""
     opener = await _entity(bridge, _FIRST)
 
-    assert await _press(opener) == "indeterminate"
+    caplog.set_level(logging.INFO)
+    await opener.async_press()
+    assert "submitted" in caplog.text.lower()
+    assert TOKEN not in caplog.text
+    assert bridge.last_outcome.frames_written == bridge.last_outcome.frames_total == _TAP_COUNT
 
     assert _targets(monitor) == [_FIRST]
 
@@ -87,7 +102,7 @@ async def test_duplicate_press(bridge, monitor) -> None:
     """Double taps can overlap before the first command finishes."""
     opener = await _entity(bridge, _FIRST)
     results = await asyncio.gather(_press(opener), _press(opener))
-    assert sorted(results) == ["indeterminate", "not_sent"]
+    assert sorted(results) == ["duplicate_suppressed", "submitted"]
     assert _targets(monitor) == [_FIRST]
 
 
@@ -105,7 +120,7 @@ async def test_disconnect_while_queued(bridge, monitor) -> None:
         await asyncio.sleep(0)
 
     await asyncio.gather(task, reconnect)
-    assert task.result() == "not_sent"
+    assert task.result() in ("disconnected", "connection_changed")
     assert bridge.shared_client.connected
     assert not _targets(monitor)
 
@@ -117,7 +132,7 @@ async def test_lock_deadline(bridge, monitor, monkeypatch) -> None:
     opener = await _entity(bridge, _FIRST)
 
     async with bridge.ctpp_lock:
-        assert await asyncio.wait_for(_press(opener), _WAIT_LIMIT) == "not_sent"
+        assert await asyncio.wait_for(_press(opener), _WAIT_LIMIT) == "expired"
 
     assert not _targets(monitor)
 
@@ -140,7 +155,7 @@ async def test_ambiguous_peer(monitor) -> None:
     monitor.vip["user-parameters"]["opendoor-address-book"].append(_door(_SECOND))
 
     async with _loaded() as instance:
-        assert await _press(await _entity(instance, _FIRST)) == "rejected"
+        assert await _press(await _entity(instance, _FIRST)) == "invalid_mapping"
         assert not _targets(monitor)
 
 
@@ -156,11 +171,17 @@ async def test_peer_index(monitor) -> None:
 async def test_drain_deadline(bridge, monitor, monkeypatch) -> None:
     """A stalled drain can leave a partial command at the monitor."""
     monkeypatch.setattr(coordinator, "_COMMAND_SECONDS", _DEADLINE)
-    monitor.writer.drain.side_effect = asyncio.Event().wait
+    monkeypatch.setattr(coordinator, "_TAP_SETTLE_SECONDS", 0)
 
-    opener = await _entity(bridge, "SBIO0255")
-    assert await asyncio.wait_for(_press(opener), _WAIT_LIMIT) == "indeterminate"
-    assert len(_relay_frames(monitor, "SBIO0255")) == 1
+    async def _stall() -> None:
+        if _relay_frames(monitor, _FIRST):
+            await asyncio.Event().wait()
+
+    monitor.writer.drain.side_effect = _stall
+
+    opener = await _entity(bridge, _FIRST)
+    assert await asyncio.wait_for(_press(opener), _WAIT_LIMIT) == "partial_write"
+    assert len(_relay_frames(monitor, _FIRST)) == 1
 
 
 async def test_actuator_names(monitor) -> None:
@@ -169,16 +190,25 @@ async def test_actuator_names(monitor) -> None:
     monitor.vip["user-parameters"]["actuator-address-book"].append(_door(second))
 
     async with _loaded() as instance:
-        await _press(await _entity(instance, second))
-        assert [body[_OP] for body in _relay_frames(monitor, second)] == _REGISTRATION_OPS
+        assert await _press(await _entity(instance, second)) == "unsupported_target"
+        assert not _relay_frames(monitor, second)
         assert not _relay_frames(monitor, "SBIO0255")
+
+
+async def test_legacy_press(monitor) -> None:
+    """A missing peer action cannot authorize a legacy sequence on shared CTPP."""
+    monitor.vip["user-parameters"]["opendoor-actions"] = []
+
+    async with _loaded() as instance:
+        assert await _press(await _entity(instance, _FIRST)) == "unsupported_target"
+        assert not _relay_frames(monitor, _FIRST)
 
 
 async def test_video_active(bridge, monitor) -> None:
     """The listener must stay paused while video owns CTPP."""
     bridge.stream._session = Mock(active=True, stop=AsyncMock())
     await bridge.events_manager.async_pause_local()
-    assert await _press(await _entity(bridge, _FIRST)) == "not_sent"
+    assert await _press(await _entity(bridge, _FIRST)) == "busy_video"
     assert not _targets(monitor)
     assert bridge.events_manager._local is None
 
@@ -245,6 +275,96 @@ async def test_poll_close(monitor, monkeypatch) -> None:
     monitor.writer.transport.abort.assert_called_once()
 
 
+async def test_stale_poll(bridge, monitor) -> None:
+    """An unrelated polling error must not disable the shared connection."""
+    opener = await _entity(bridge, _FIRST)
+    bridge.last_update_success = False
+    assert opener.available
+    await opener.async_press()
+    assert _targets(monitor) == [_FIRST]
+
+    bridge.entry.state = ConfigEntryState.NOT_LOADED
+    assert not opener.available
+
+
+async def test_diagnostic(bridge) -> None:
+    """Automations need the last reason even when ring events are off."""
+    await bridge.events_manager.async_stop()
+    bridge.events_manager = None
+
+    entities = []
+    await sensor.async_setup_entry(bridge.hass, bridge.entry, entities.extend)
+
+    diagnostic, = entities
+    opener = await _entity(bridge, _FIRST)
+    await opener.async_press()
+    assert diagnostic.native_value == "submitted"
+    assert diagnostic.extra_state_attributes["frames_written"] == _TAP_COUNT
+
+    assert await _press(opener) == "duplicate_suppressed"
+    assert diagnostic.native_value == "not_sent"
+    assert diagnostic.extra_state_attributes["reason"] == "duplicate_suppressed"
+    assert datetime.fromisoformat(diagnostic.extra_state_attributes["timestamp"]).tzinfo
+
+
+@pytest.mark.parametrize("reason", ["connection_changed", "busy_video"])
+async def test_queued_owner(bridge, monitor, reason: str) -> None:
+    """An old client can still accept bytes after ownership has changed."""
+    opener = await _entity(bridge, _FIRST)
+    original = bridge._shared_client
+
+    async with bridge.ctpp_lock:
+        task = asyncio.create_task(_press(opener))
+        await asyncio.sleep(0)
+        assert not task.done()
+
+        if reason == "connection_changed":
+            bridge._shared_client = Mock(connected=True)
+        else:
+            bridge.stream._session = Mock(active=True, stop=AsyncMock())
+
+    actual = await task
+    bridge._shared_client = original
+    assert actual == reason
+    assert not _relay_frames(monitor, _FIRST)
+
+
+async def test_keepalive_expiry(bridge, monitor, monkeypatch) -> None:
+    """Waiting for renewal cannot extend the original deadline."""
+    monkeypatch.setattr(coordinator, "_COMMAND_SECONDS", _DEADLINE)
+
+    async with _held_renewal(bridge, monkeypatch):
+        assert await _press(await _entity(bridge, _FIRST)) == "busy_keepalive"
+
+    assert not _relay_frames(monitor, _FIRST)
+
+
+@asynccontextmanager
+async def _held_renewal(bridge, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _renew(*args) -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(coordinator, "ctpp_init_sequence", _renew)
+
+    renewal = asyncio.create_task(_renew_locked(bridge))
+    await started.wait()
+
+    try:
+        yield
+    finally:
+        release.set()
+        await renewal
+
+
+async def _renew_locked(bridge) -> None:
+    async with bridge.ctpp_lock:
+        await bridge._reregister_ctpp(bridge.shared_client)
+
+
 def _door(address: str) -> dict:
     return {"name": "Gate", "apt-address": address, "output-index": 1}
 
@@ -261,10 +381,12 @@ async def _entity(instance, address):
 
 
 async def _press(opener: button.OpenButton) -> str:
-    with pytest.raises(HomeAssistantError) as error:
+    try:
         await opener.async_press()
+    except HomeAssistantError as error:
+        return error.translation_key
 
-    return error.value.translation_key
+    return "submitted"
 
 
 def _relay_frames(monitor, address: str) -> list[bytes]:
@@ -290,6 +412,7 @@ async def _loaded():
 
     try:
         await tasks[0]
+        entry.state = ConfigEntryState.LOADED
         assert entry.runtime_data.shared_client.connected
         yield entry.runtime_data
     finally:
