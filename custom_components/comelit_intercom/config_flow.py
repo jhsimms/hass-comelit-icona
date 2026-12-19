@@ -39,7 +39,6 @@ class _Error(StrEnum):
     ADDRESS = "invalid_address"
 
 
-
 _TOKEN = re.compile(r"[0-9a-fA-F]{32}")
 _NULL_TOKEN = "0" * 32
 _VALIDATION_SECONDS = 30
@@ -54,8 +53,6 @@ _OPTIONS = {
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Validate credentials before creating or replacing a monitor entry."""
 
-    _discovered_host: str | None = None
-
     @staticmethod
     @callback
     def async_get_options_flow(
@@ -63,6 +60,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> OptionsFlowHandler:
         """Keep local notification and logging preferences per monitor."""
         return OptionsFlowHandler()
+
+    _discovered_host: str | None = None
 
     async def async_step_dhcp(
         self, discovery_info: DhcpServiceInfo

@@ -44,16 +44,6 @@ from .opener import (
 )
 from .video_stream import ComelitStreamManager
 
-
-@dataclass(frozen=True)
-class _Press:
-    target: Opener
-    client: IconaBridgeClient
-    channel: Channel
-    pressed: float
-    deadline: float
-
-
 _LOGGER = logging.getLogger(__name__)
 _COMMAND_SECONDS = 2.0
 _POLL_SECONDS = 20.0
@@ -61,12 +51,7 @@ _TAP_SETTLE_SECONDS = 0.20
 _CTPP = "CTPP"
 _STAMP_MASK = 0xFFFFFFFF
 
-
-# CTPP re-registration cadence. The panel silently expires our ring
-# registration if we don't periodically re-assert it — after which the socket
-# stays up but no rings arrive. Re-registering on this cadence keeps it fresh
-# and, because it exchanges packets, doubles as the socket keepalive (well under
-# the client's 300s idle timeout, aligned with the panel's ~120s renewal cycle).
+# The monitor can expire registration while leaving the socket open.
 _KEEPALIVE_INTERVAL = 120
 _KEEPALIVE_TIMEOUT = 5.0
 
@@ -77,6 +62,15 @@ _BACKOFF_FACTOR = 2
 # (network blip, reboot); we keep retrying (5s → … → 60s cap) until it's back.
 _RECONNECT_BACKOFF_START = 5
 _RECONNECT_BACKOFF_MAX = 60
+
+
+@dataclass(frozen=True)
+class _Press:
+    target: Opener
+    client: IconaBridgeClient
+    channel: Channel
+    pressed: float
+    deadline: float
 
 
 class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):

@@ -24,10 +24,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
     """Load the address book before creating buttons so each has a stable target."""
     coordinator = ComelitDataUpdateCoordinator(hass, entry)
 
-    # Fetch initial data (raises ConfigEntryNotReady on failure)
     await coordinator.async_config_entry_first_refresh()
 
-    # Store the coordinator on the config entry (modern runtime_data pattern)
     entry.runtime_data = coordinator
 
     if entry.options.get(CONF_ENABLE_NOTIFICATIONS, True):

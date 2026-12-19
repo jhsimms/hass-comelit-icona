@@ -52,10 +52,6 @@ async def async_setup_entry(
 class ComelitDoorbellEvent(ComelitEntity, EventEntity):
     """A doorbell that fires 'ring'/'missed_call' for one caller."""
 
-    _attr_device_class = EventDeviceClass.DOORBELL
-    _attr_event_types = EVENT_TYPES
-    _attr_icon = "mdi:doorbell-video"
-
     def __init__(
         self,
         coordinator: ComelitDataUpdateCoordinator,
@@ -71,6 +67,10 @@ class ComelitDoorbellEvent(ComelitEntity, EventEntity):
         self._attr_translation_key = "floor" if key == "floor" else "doorbell"
         self._attr_translation_placeholders = {"name": name}
         self._attr_unique_id = f"{coordinator.entry.unique_id}_doorbell_{key}"
+
+    _attr_device_class = EventDeviceClass.DOORBELL
+    _attr_event_types = EVENT_TYPES
+    _attr_icon = "mdi:doorbell-video"
 
     @property
     def available(self) -> bool:
@@ -100,7 +100,6 @@ class ComelitDoorbellEvent(ComelitEntity, EventEntity):
 
     @callback
     def _handle_ring(self, payload: dict[str, Any]) -> None:
-        """Trigger if the ring's caller matches this doorbell."""
         caller = payload.get("caller") or ""
 
         if self._matcher(caller):

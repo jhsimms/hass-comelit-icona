@@ -83,11 +83,6 @@ class GateOutcomeSensor(ComelitEntity, SensorEntity):
 class ComelitLastRingSensor(RestoreSensor):
     """Timestamp of the most recent doorbell ring (persisted across restarts)."""
 
-    _attr_has_entity_name = True
-    _attr_translation_key = "last_ring"
-    _attr_device_class = SensorDeviceClass.TIMESTAMP
-    _attr_icon = "mdi:bell-ring-outline"
-
     def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
         """Initialize."""
         self._coordinator = coordinator
@@ -95,6 +90,11 @@ class ComelitLastRingSensor(RestoreSensor):
         self._attr_device_info = coordinator.device_info
         self._value: datetime | None = None
         self._attr_extra_state_attributes: dict[str, Any] = {}
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "last_ring"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:bell-ring-outline"
 
     @property
     def native_value(self) -> datetime | None:
@@ -129,17 +129,17 @@ class ComelitLastRingSensor(RestoreSensor):
 class ComelitRingCountSensor(RestoreSensor):
     """Running count of doorbell rings (persisted across restarts)."""
 
-    _attr_has_entity_name = True
-    _attr_translation_key = "ring_count"
-    _attr_icon = "mdi:bell-ring-outline"
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-
     def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
         """Initialize."""
         self._coordinator = coordinator
         self._attr_unique_id = f"{coordinator.entry.unique_id}_ring_count"
         self._attr_device_info = coordinator.device_info
         self._count = 0
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "ring_count"
+    _attr_icon = "mdi:bell-ring-outline"
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
 
     @property
     def native_value(self) -> int:

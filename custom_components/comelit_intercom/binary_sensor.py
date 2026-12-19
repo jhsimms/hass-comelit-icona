@@ -36,16 +36,16 @@ async def async_setup_entry(
 
 
 class ComelitConnectivitySensor(ComelitEntity, BinarySensorEntity):
-    """Reports whether the ICONA bridge is reachable and authenticating."""
-
-    _attr_translation_key = "connectivity"
-    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    """Show whether the monitor has a live CTPP registration."""
 
     def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
         """Initialize."""
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.entry.unique_id}_connectivity"
+
+    _attr_translation_key = "connectivity"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     @property
     def is_on(self) -> bool:
@@ -61,11 +61,6 @@ class ComelitConnectivitySensor(ComelitEntity, BinarySensorEntity):
 class ComelitRingingSensor(BinarySensorEntity):
     """On while the doorbell is ringing (auto-clears after a timeout)."""
 
-    _attr_has_entity_name = True
-    _attr_translation_key = "ringing"
-    _attr_device_class = BinarySensorDeviceClass.SOUND
-    _attr_icon = "mdi:doorbell-video"
-
     def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
         """Initialize."""
         self._coordinator = coordinator
@@ -73,6 +68,11 @@ class ComelitRingingSensor(BinarySensorEntity):
         self._attr_device_info = coordinator.device_info
         self._attr_is_on = False
         self._cancel_off = None
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "ringing"
+    _attr_device_class = BinarySensorDeviceClass.SOUND
+    _attr_icon = "mdi:doorbell-video"
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to ring dispatches."""

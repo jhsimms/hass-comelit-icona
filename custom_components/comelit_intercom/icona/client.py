@@ -267,7 +267,6 @@ class IconaBridgeClient:
         except (OSError, EOFError, ProtocolError, asyncio.QueueFull, ValueError):
             self._invalidate()
 
-
     async def _read_packet(self) -> tuple[int, bytes]:
         header = await self._reader.readexactly(HEADER_SIZE)
 
